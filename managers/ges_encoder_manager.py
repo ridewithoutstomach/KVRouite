@@ -1178,6 +1178,13 @@ def _overlays_setzen(layer, overlay_list, breite, hoehe, abbildung,
         if not bild or not os.path.isfile(bild):
             log(f"[GES] Overlay skipped, file missing: {bild}")
             continue
+        # GIF ist als Overlay gesperrt (core/ges_backend.ist_gif): GES haengt
+        # damit. Ein GIF aus einem alten Projekt faellt hier heraus, statt
+        # den Export einfrieren zu lassen.
+        if bild.lower().endswith(".gif"):
+            log(f"[GES] Overlay skipped, GIF not supported "
+                f"(please use PNG): {bild}")
+            continue
         roh_start = float(ovl.get("start", 0.0))
         roh_ende = float(ovl.get("end", 0.0))
         if roh_ende <= roh_start:

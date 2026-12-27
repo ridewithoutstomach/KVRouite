@@ -107,6 +107,27 @@ def unavailable_reason():
 NS = 1_000_000_000
 
 
+GIF_MELDUNG = ("GIF images cannot be used as overlays: the preview would "
+               "freeze. Please convert the image to PNG.")
+
+
+def ist_gif(pfad):
+    """True fuer jede .gif-Datei - GIF ist als Overlay gesperrt.
+
+    Mit einem GIF-Overlay kommt commit_sync() nie zurueck, wenn die
+    angehaltene Vorschau im Overlay-Bereich steht - die App friert ein.
+    Gemessen auf beiden Systemen:
+    - Kubuntu, GStreamer 1.28.2 (15.11.2026): GIF wird ueber avdemux_gif
+      als Video geladen (is_image() False, 1 Bild = 0,04 s) und haengt.
+    - Windows, GStreamer 1.28.6 (27.12.2026): is_image() ist True, die
+      Vorschau haengt trotzdem (AppHang, Stack in _rebuild/commit_sync).
+    PNG haengt auf beiden nicht. Deshalb wird nicht nach dem Verhalten von
+    GStreamer gefragt, sondern jedes GIF abgelehnt - auf allen Systemen
+    gleich. Umgewandelt wird bewusst nicht.
+    """
+    return bool(pfad) and str(pfad).lower().endswith(".gif")
+
+
 
 class _BildBruecke(QObject):
     """Bringt Bilder vom GStreamer-Thread in den Qt-Hauptthread.
@@ -1412,6 +1433,13 @@ class GesPlayerBackend:
             ende_ns = self._raw_to_final(int(ovl["end"] * NS))
             if ende_ns <= start_ns:
                 continue                 # liegt komplett in einem Schnitt
+            # GIF: commit_sync() unten haengt sonst fuer immer (siehe
+            # ist_gif). Betrifft alte Projekte, in denen schon ein GIF
+            # steht. Die Vorschau laesst es aus, im Projekt bleibt es stehen.
+            if ist_gif(ovl["image"]):
+                self._note(f"Overlay skipped, GIF not supported "
+                           f"(please use PNG): {ovl['image']}")
+                continue
             try:
                 uri = GLib.filename_to_uri(os.path.abspath(ovl["image"]), None)
                 asset = GES.UriClipAsset.request_sync(uri)

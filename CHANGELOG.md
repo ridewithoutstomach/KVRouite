@@ -8,6 +8,69 @@ Versions up to and including 5.0 are documented in the GitHub releases only.
 
 ---
 
+## 7.07 - 2026-10-24
+
+### Fixed
+
+**Linux: a crashing hardware encoder no longer takes KVRouite down during
+"Detect HW"**
+
+Reported in PR #53: on an Intel Haswell notebook (Linux Mint 22, VA-API with
+the i965 driver) the Intel Media SDK behind `qsvh264enc` aborted the test run
+with a C assertion (SIGABRT). This cannot be caught in Python, so KVRouite
+closed immediately, and the working `vah264enc` on the same machine was never
+tested. On Linux every encoder candidate is now tested in its own Python
+process. If that process crashes, hangs (60 s limit) or ends without a
+result, only this encoder is marked as not working, with the signal and the
+last driver message in the detection log, and the detection goes on with the
+next one. Windows and macOS keep the detection exactly as before. Checked on
+Linux with NVIDIA (same result as before: CPU, nvidia_h264, nvidia_hevc) and
+with a simulated SIGABRT in the test process.
+
+**Self-test: HEVC export failed with "not-negotiated" on Linux with NVIDIA**
+
+The test video of the self-test was built without a pixel format, so
+`x264enc` chose its first one and wrote H.264 High 4:4:4 with 10 bit, which
+no camera produces. The NVIDIA HEVC path could not handle this source, and
+the self-test reported "export with nvidia_hevc" as failed although HEVC
+exports of real videos work. The test video is now built as 8-bit 4:2:0
+(`format=I420`), like real camera footage.
+
+**Linux with Wayland: crash after the GoPro extractor**
+
+On Kubuntu with a Wayland session (NVIDIA RTX 2060) KVRouite crashed with a
+segmentation fault when the extracted GoPro track was imported. Under Wayland
+Qt redraws the embedded video and map windows immediately while the layout
+is being rearranged, a paint event started while another one was still
+running ("Recursive repaint detected"), and Qt crashed. KVRouite now starts
+through XWayland (`QT_QPA_PLATFORM=xcb`) when it finds a Wayland session.
+A `QT_QPA_PLATFORM` you set yourself is kept, and without XWayland KVRouite
+stays on Wayland. X11 sessions, Windows and macOS are not affected. Checked
+on Kubuntu with Wayland: the GoPro extractor now runs through without the
+variable being set.
+
+**GIF overlays froze KVRouite (Linux and Windows)**
+
+Inserting a GIF as an overlay froze KVRouite: rebuilding the preview never
+returned while the paused preview stood inside the overlay. On Kubuntu
+(GStreamer 1.28.2) the GIF is loaded as a video and cut to its own length
+(a single-frame GIF to 0.04 s instead of the chosen 15 s); on Windows
+(GStreamer 1.28.6) it is loaded as an image, and the preview froze all the
+same. PNG overlays were not affected on either system. GIF is therefore no
+longer accepted as an overlay, on all systems: GIF files are no longer
+offered in the image dialogs, and choosing one anyway shows "GIF not
+supported - please convert the image to PNG". GIF overlays already saved in
+a project are left out of the preview and the export instead of freezing
+them; they stay in the project. Checked on Kubuntu and Windows: the preview
+no longer freezes with a GIF, PNG overlays are inserted as before.
+
+### Security
+
+**Pillow 13.0.0** (was 12.3.0), fixes the Dependabot alerts of 2026-10-24,
+and **setuptools 84.1.0** for the Windows build (was 84.0.0).
+
+---
+
 ## 7.06 - 2026-10-15
 
 ### Added

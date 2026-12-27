@@ -54,7 +54,7 @@ from PySide6.QtWidgets import (
 
 from core import overlay_library
 
-BILDFILTER = ("Images (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff);;"
+BILDFILTER = ("Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;"
               "All files (*)")
 
 
@@ -219,6 +219,11 @@ class OverlayInsertDialog(QDialog):
             self, "Choose overlay image", "", BILDFILTER)
         if not pfad:
             return
+        from core import ges_backend
+        if ges_backend.ist_gif(pfad):
+            QMessageBox.warning(self, "GIF not supported",
+                                ges_backend.GIF_MELDUNG)
+            return
         self._neue_datei = pfad
         self.haken_bibliothek.setEnabled(True)
         self._liste_fuellen()
@@ -280,6 +285,15 @@ class OverlayInsertDialog(QDialog):
         if not pfad or not os.path.isfile(pfad):
             QMessageBox.warning(self, "Image missing",
                                 "This file no longer exists:\n" + str(pfad))
+            return
+
+        # Hier und nicht nur in der Dateiauswahl: das Bild kann auch aus der
+        # Bibliothek oder aus einem alten Projekt kommen, in dem schon ein
+        # GIF steht.
+        from core import ges_backend
+        if ges_backend.ist_gif(pfad):
+            QMessageBox.warning(self, "GIF not supported",
+                                ges_backend.GIF_MELDUNG)
             return
 
         dauer = self.spin_dur.value()

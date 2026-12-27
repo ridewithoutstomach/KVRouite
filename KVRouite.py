@@ -300,6 +300,23 @@ base_dir = os.path.dirname(os.path.abspath(__file__))
 if platform.system() != "Darwin":
     os.environ["QSG_RHI_BACKEND"] = "opengl"
 
+# Linux unter Wayland: ueber XWayland (xcb) starten.
+# Unter Wayland schickt Qt beim Umordnen des Layouts ein sofortiges Neuzeichnen
+# an native Unterfenster (mpv ueber winId(), die Karte). Ein paintEvent laeuft
+# dann, waehrend schon gezeichnet wird -> "Recursive repaint detected" und
+# Speicherzugriffsfehler in libQt6Gui (Kubuntu, 15.11.2026, nach dem
+# GoPro-Extraktor). Mit QT_QPA_PLATFORM=xcb lief es durch.
+# Wer QT_QPA_PLATFORM selbst setzt, behaelt seine Wahl. Ohne DISPLAY gibt es
+# kein XWayland, dann bleibt es bei Wayland statt gar nicht zu starten.
+if (sys.platform.startswith("linux")
+        and not os.environ.get("QT_QPA_PLATFORM")
+        and (os.environ.get("XDG_SESSION_TYPE") == "wayland"
+             or os.environ.get("WAYLAND_DISPLAY"))
+        and os.environ.get("DISPLAY")):
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
+    print("[INFO] Wayland session detected - using XWayland (xcb) "
+          "for stable video embedding. Set QT_QPA_PLATFORM to override.")
+
 def resource_path(rel_path: str) -> str:
     """
     Gibt den absoluten Pfad zu einer Ressource (z.B. Icon) zurück.

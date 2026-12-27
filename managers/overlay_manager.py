@@ -503,6 +503,11 @@ class OverlayManager(QObject):
             def on_browse(checked=None):
                 f, _ = QFileDialog.getOpenFileName(self, "Select overlay image")
                 if f:
+                    from core import ges_backend
+                    if ges_backend.ist_gif(f):
+                        QMessageBox.warning(self, "GIF not supported",
+                                            ges_backend.GIF_MELDUNG)
+                        return
                     self.line_img.setText(f)
 
             btn_browse = QPushButton("...")
@@ -592,6 +597,12 @@ class OverlayManager(QObject):
             dann accept()
             """
             image_val = self.line_img.text().strip()
+            # Der Pfad kann auch eingetippt sein - deshalb hier pruefen.
+            from core import ges_backend
+            if ges_backend.ist_gif(image_val):
+                QMessageBox.warning(self, "GIF not supported",
+                                    ges_backend.GIF_MELDUNG)
+                return
             scale_val = self.spin_scale.value()
             corner_val= self.combo_corner.currentText()
             dx_val    = self.spin_dx.value()

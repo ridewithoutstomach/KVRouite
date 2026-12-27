@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
 
 from core import overlay_library
 
-BILDFILTER = ("Images (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff);;"
+BILDFILTER = ("Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;"
               "All files (*)")
 
 
@@ -204,6 +204,11 @@ class OverlayLibraryDialog(QDialog):
         pfad, _ = QFileDialog.getOpenFileName(
             self, "Add image", "", BILDFILTER)
         if not pfad:
+            return
+        from core import ges_backend
+        if ges_backend.ist_gif(pfad):
+            QMessageBox.warning(self, "GIF not supported",
+                                ges_backend.GIF_MELDUNG)
             return
         for i, vorhanden in enumerate(self._eintraege):
             if os.path.normcase(os.path.abspath(vorhanden["pfad"])) == \
