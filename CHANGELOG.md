@@ -10,6 +10,63 @@ Versions up to and including 5.0 are documented in the GitHub releases only.
 
 ## 7.07 - 2026-10-24
 
+### Added
+
+**Export2GoPro: exported videos accepted like a GoPro file**
+
+Some programs and platforms only accept videos that look like an original
+GoPro file, with the GoPro telemetry track, the GoPro identity and the
+low-res file next to it. A cut and re-encoded video no longer has them. The new menu entry File ->
+"Export2GoPro..." (below "Export Video...", explained in its tooltip) runs
+the normal export in Encode-Mode and then adds:
+- a telemetry track "GoPro MET" with GPS data from the loaded GPX, cut to the
+  exported video exactly like "Save GPX" does (GPS5 and GPS9, 10 Hz, as a
+  HERO11 writes it),
+- the GoPro identity (firmware, camera ID, ...) of the first source video if
+  it is a GoPro file, otherwise a default HERO11 identity,
+- the GoPro names of the video and audio tracks,
+- the low-res file (LRV) that every GoPro writes next to its videos: H.264
+  768x432, about 3 Mbit/s, with the same telemetry, as in an original
+  HERO11 LRV.
+
+The LRV is found only by the GoPro naming (GX123456.MP4 next to
+GL123456.LRV); the same name with another ending (final_out.mp4 +
+final_out.LRV) is not found. Export2GoPro therefore asks for a folder only
+and names the files GX999999.MP4 and GL999999.LRV; no camera counts that
+high. If one of them already exists in the folder, KVRouite asks for another
+number and suggests the next free one. Nothing is ever overwritten: the
+names are checked again right before writing.
+
+The telemetry is appended to the exported video, which takes a few seconds
+even for 11 GB; the video itself is neither copied nor re-encoded and the
+file stays playable at every moment. The LRV is rendered from the finished
+video (measured: about 70 s for 5 minutes of 4K). No additional tool
+(MP4Box, ffmpeg) is needed, so it works the same on Linux, Windows and
+macOS. Export2GoPro needs the Encode-Mode and a loaded GPX; otherwise it
+says so before anything is rendered. "Export Video..." is unchanged. If the
+telemetry or the LRV cannot be added, the exported video is kept and a
+message points to the log. Checked: a 4K export with the telemetry and a
+LRV built this way was accepted like an original GoPro file, with GPS,
+high-res and low-res video (GX999999.MP4 + GL999999.LRV).
+
+**Projects can be opened on another system: missing source files are
+located**
+
+A project stores the full paths of its videos and overlay images. A project
+saved on Linux ("/run/media/.../GX050093.MP4") could not be opened on
+Windows ("F:\...\GX050093.MP4") and vice versa. When a project is loaded and
+a file is missing, KVRouite now asks where it is, as Shotcut does ("Locate…",
+"Cancel loading"; overlay images can also be skipped). From the first answer
+KVRouite learns how the start of the path changed (e.g.
+"/run/media/user/Elements" -> "F:") and finds the following videos of the
+project there without asking again; only files that are still missing are
+asked for one by one. A video whose length differs from the one stored in
+the project is not taken without asking. The new paths are used for the
+videos, the overlays and the marked voice/vehicle stretches; saving the
+project keeps them. Checked with a project saved on Linux and opened on
+Windows: after locating the first GoPro file the second one was found
+automatically.
+
 ### Fixed
 
 **Linux: a crashing hardware encoder no longer takes KVRouite down during

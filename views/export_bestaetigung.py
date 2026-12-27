@@ -51,12 +51,16 @@ class ExportBestaetigung(QDialog):
     """Rueckgabe wie QDialog.exec(): Accepted heisst Export starten."""
 
     def __init__(self, parent=None, gesamt_sekunden=0.0, dateien=1,
-                 sprechstellen=None, fahrzeugstellen=0):
+                 sprechstellen=None, fahrzeugstellen=0, export2gopro=False):
         """sprechstellen: (Anzahl, Sekunden) der markierten Stellen, oder
         None wenn keine gesetzt sind - dann trennt der Voice Remover im
-        ganzen behaltenen Material."""
+        ganzen behaltenen Material.
+        export2gopro: aufgerufen ueber das Menue "Export2GoPro..." - dann
+        steht ein Hinweis auf die GoPro-Telemetrie im Fenster."""
         super().__init__(parent)
-        self.setWindowTitle("Export - Encode-Mode")
+        self._export2gopro = bool(export2gopro)
+        self.setWindowTitle("Export2GoPro - Encode-Mode" if self._export2gopro
+                            else "Export - Encode-Mode")
         self.settings = QSettings("KVRouite", "KVRouite")
         self._gesamt = float(gesamt_sekunden or 0.0)
         self._dateien = max(1, int(dateien or 1))
@@ -105,6 +109,20 @@ class ExportBestaetigung(QDialog):
             agrid.addWidget(info, zeile, 1)
         agrid.setColumnStretch(1, 1)
         aussen.addWidget(audio_gruppe)
+
+        # (C) Export2GoPro (Menue, core/export2gopro, ab 7.07): nur Hinweis
+        if self._export2gopro:
+            gopro_gruppe = QGroupBox("Export2GoPro", self)
+            glayout = QVBoxLayout(gopro_gruppe)
+            gopro_info = QLabel(
+                "After the export, GPS telemetry from the GPX (cut to the "
+                "video, as with Export GPX) and the GoPro identity are added "
+                "to the MP4, and a low-res file (LRV) is created, so that it "
+                "is accepted like a GoPro file. This takes a few seconds; the "
+                "video itself is not changed.", gopro_gruppe)
+            gopro_info.setWordWrap(True)
+            glayout.addWidget(gopro_info)
+            aussen.addWidget(gopro_gruppe)
 
         # Lite: Tonspur und Daempfer gehen ueberall, nur "Remove voices"
         # braucht das Voice-Zusatzpaket - ohne es bleibt der Schalter grau.

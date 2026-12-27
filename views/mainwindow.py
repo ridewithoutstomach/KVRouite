@@ -696,6 +696,20 @@ class MainWindow(QMainWindow):
         render_action.triggered.connect(self.on_render_clicked)
         file_menu.addAction(render_action)
 
+        # Export2GoPro (ab 7.07, core/export2gopro): eigener Eintrag, der
+        # Mouseover erklaert ihn.
+        gopro_action = QAction("Export2GoPro...", self)
+        gopro_action.setToolTip(
+            "Export the edited video (Encode-Mode) and add GPS telemetry "
+            "from the GPX\nand the GoPro identity, so that it is accepted "
+            "like a GoPro file\n(GX999999.MP4 with GPS, plus the low-res file GL999999.LRV).")
+        gopro_action.setStatusTip(
+            "Export the video like a GoPro file with GPS telemetry from the "
+            "GPX, plus the GoPro low-res file (LRV).")
+        gopro_action.triggered.connect(self.on_export2gopro_clicked)
+        file_menu.addAction(gopro_action)
+        file_menu.setToolTipsVisible(True)
+
         # --- Shortcuts-Menü (ehemals "Edit") ---
         shortcuts_menu = menubar.addMenu("Edit")
         shortcuts_menu.setStatusTip("Keyboard shortcuts and player controls")
@@ -9665,7 +9679,33 @@ class MainWindow(QMainWindow):
         
         
     ## on_safe_click
-    def on_render_clicked(self):
+    def on_export2gopro_clicked(self):
+        """Menue File -> Export2GoPro... (ab 7.07).
+
+        Derselbe Export wie "Export Video..." im Encode-Mode, danach baut
+        core/export2gopro die GPS-Telemetrie aus der GPX und die
+        GoPro-Kennungen in die fertige Datei ein und erzeugt die LRV - fuer
+        Software, die nur GoPro-Dateien annimmt.
+        """
+        self.on_render_clicked(export2gopro=True)
+
+    def on_render_clicked(self, checked=False, export2gopro=False):
+        # export2gopro: aus dem Menue "Export2GoPro..." - nur Encode-Mode
+        # und nur mit GPX. Die Punkte werden VOR dem Export geholt, damit
+        # ein Fehler nicht erst nach einer Stunde Rendern auffaellt.
+        gopro = None
+        if export2gopro:
+            if self._edit_mode != "encode":
+                QMessageBox.information(
+                    self, "Export2GoPro",
+                    "Export2GoPro needs the Encode-Mode: the video is "
+                    "rendered anew and the GoPro telemetry is added "
+                    "afterwards.\n\nPlease switch to Encode-Mode first.")
+                return
+            gopro = self._export2gopro_cfg()
+            if gopro is None:
+                return
+
         # 1) Sicherheitsabfrage. Im Encode-Mode zeigt sie zugleich die
         # Encoder-Einstellungen und die drei Schalter der Tonspur
         # (views/export_bestaetigung) - was dort umgeschaltet wird, steht
@@ -9684,7 +9724,8 @@ class MainWindow(QMainWindow):
                 self, gesamt_sekunden=max(0.0, gesamt),
                 dateien=len(self.playlist),
                 sprechstellen=(anzahl, sekunden) if anzahl else None,
-                fahrzeugstellen=len(self._fahrzeugstellen_global()))
+                fahrzeugstellen=len(self._fahrzeugstellen_global()),
+                export2gopro=bool(gopro))
             ergebnis = frage.exec()
             # Die drei Schalter koennen dort umgestellt worden sein.
             self._sprechstellen_bedienung_nachziehen()
@@ -9847,6 +9888,19 @@ class MainWindow(QMainWindow):
                 "view360": self._blick360_export_cfg(fuer_export=True)
             }
 
+            # Export2GoPro (Menue, core/export2gopro): nach dem Render wird
+            # die GPS-Telemetrie aus der GPX eingebaut - dieselben Punkte wie
+            # bei "Save GPX", zugeschnitten auf das exportierte Video.
+            # Ziel: Ordner waehlen, Namen nach GoPro-Schema (GX999999.MP4 +
+            # GL999999.LRV) - nur so wird die LRV gefunden.
+            ausgabe = None
+            if gopro:
+                namen = self._export2gopro_ziel()
+                if namen is None:
+                    return
+                ausgabe, gopro["lrv"] = namen
+                export_data["export2gopro"] = gopro
+
             
             #temp_dir = tempfile.gettempdir()
             # 6) In unser KVRouite-Temp speichern
@@ -9867,7 +9921,7 @@ class MainWindow(QMainWindow):
             dlg.show()  # ⬅️ Fenster sofort zeigen!
             QApplication.processEvents()  # ⬅️ wichtig, damit GUI reagiert
 
-            dlg.run_encoding(json_path)  # ⬅️ d
+            dlg.run_encoding(json_path, ausgabe=ausgabe)  # ⬅️ d
             
             
             return
@@ -11829,7 +11883,130 @@ class MainWindow(QMainWindow):
         else:
             self.setWindowTitle(grund)
 
+    def _quellen_suchen(self, project_data, projektdatei) -> bool:
+        """Fehlende Quelldateien eines Projekts wiederfinden (wie Shotcut).
+
+        Fehlt ein Video oder Overlay-Bild am gespeicherten Ort, fragt
+        KVRouite, wo es jetzt liegt. Aus der ersten Angabe wird die
+        Ersetzung des Pfadanfangs gelernt (core/quellpfade) und auf alle
+        weiteren Dateien angewendet - die Folge-GoPros werden so ohne
+        Rueckfrage gefunden. Die neuen Pfade stehen danach in project_data.
+        Videos muessen gefunden werden (sonst stimmt die Zeitachse nicht),
+        Overlays duerfen uebersprungen werden.
+        Rueckgabe False: der Nutzer hat das Laden abgebrochen.
+        """
+        from core import quellpfade as qp
+        fehlend = [(art, p) for art, p in qp.projekt_pfade(project_data)
+                   if not os.path.isfile(p)]
+        if not fehlend:
+            return True
+
+        projektordner = os.path.dirname(os.path.abspath(projektdatei))
+        playlist = list(project_data.get("playlist", []) or [])
+        dauern = project_data.get("video_durations", []) or []
+        ersetzungen, neu_fuer, letzter_ordner = [], {}, projektordner
+
+        def dauer_passt(alt, neu):
+            """Laenge laut Projekt gegen die Datei - schuetzt vor einer
+            falschen Datei gleichen Namens. Unbekannt: passt."""
+            try:
+                soll = float(dauern[playlist.index(alt)])
+                from core.mp4_keyframes import video_duration_from_container
+                ist = video_duration_from_container(neu)
+            except Exception:
+                return True
+            return ist is None or abs(float(ist) - soll) < 1.0
+
+        for art, alt in fehlend:
+            name = qp.dateiname(alt)
+            neu = (qp.anwenden(ersetzungen, alt)
+                   or qp.im_ordner(letzter_ordner, alt)
+                   or qp.im_ordner(projektordner, alt))
+            if neu and art == "video" and not dauer_passt(alt, neu):
+                print(f"[WARN] {neu}: length differs from the project - asking")
+                neu = None
+            while neu is None:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Warning)
+                box.setWindowTitle("Source file not found")
+                was = "Video" if art == "video" else "Overlay image"
+                box.setText(
+                    f"{was} not found:\n{alt}\n\n"
+                    "The project may have been saved on another system "
+                    "(Linux/Windows) or the file was moved.\n"
+                    f"Please locate {name}. The other files are then "
+                    "searched in the same place.")
+                knopf_suchen = box.addButton("Locate…", QMessageBox.AcceptRole)
+                knopf_weiter = (box.addButton("Skip", QMessageBox.DestructiveRole)
+                                if art != "video" else None)
+                knopf_abbruch = box.addButton("Cancel loading", QMessageBox.RejectRole)
+                box.setDefaultButton(knopf_suchen)
+                box.exec()
+                geklickt = box.clickedButton()
+                if geklickt is knopf_abbruch:
+                    return False
+                if knopf_weiter is not None and geklickt is knopf_weiter:
+                    break
+                filter_ = ("Videos (*.mp4 *.MP4 *.mov *.MOV);;All files (*)"
+                           if art == "video" else
+                           "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;"
+                           "All files (*)")
+                pfad, _ = QFileDialog.getOpenFileName(
+                    self, f"Locate {name}", os.path.join(letzter_ordner, name),
+                    filter_)
+                if not pfad:
+                    continue
+                if qp.dateiname(pfad).casefold() != name.casefold():
+                    if QMessageBox.question(
+                            self, "Different file name",
+                            f"The project expects {name},\nyou chose "
+                            f"{os.path.basename(pfad)}.\n\nUse it anyway?",
+                            QMessageBox.Yes | QMessageBox.No,
+                            QMessageBox.No) != QMessageBox.Yes:
+                        continue
+                if art == "video" and not dauer_passt(alt, pfad):
+                    if QMessageBox.question(
+                            self, "Different length",
+                            f"{os.path.basename(pfad)} does not have the "
+                            "length stored in the project - it may be a "
+                            "different video.\n\nUse it anyway?",
+                            QMessageBox.Yes | QMessageBox.No,
+                            QMessageBox.No) != QMessageBox.Yes:
+                        continue
+                neu = os.path.normpath(pfad)
+                e = qp.ersetzung(alt, neu)
+                if e and e not in ersetzungen:
+                    ersetzungen.insert(0, e)
+            if neu:
+                neu_fuer[alt] = neu
+                letzter_ordner = os.path.dirname(neu)
+                print(f"[INFO] Source file found: {alt} -> {neu}")
+            else:
+                print(f"[INFO] Overlay image skipped (not found): {alt}")
+
+        qp.projekt_umschreiben(project_data, neu_fuer)
+        if neu_fuer:
+            QMessageBox.information(
+                self, "Source files found",
+                f"{len(neu_fuer)} file(s) were found at a new location.\n\n"
+                "Save the project to keep the new paths.")
+        return True
+
     def process_open_project(self, filename: str):
+        # Projektdatei lesen und fehlende Quelldateien suchen (ab 7.07) -
+        # VOR dem Ladefenster, weil dabei gefragt werden kann, wo eine Datei
+        # jetzt liegt (Projekt unter Linux gespeichert, unter Windows
+        # geoeffnet oder umgekehrt). Abgebrochen: nichts wird angefasst.
+        try:
+            with open(filename, "r", encoding="utf-8") as f:
+                project_data = json.load(f)
+        except Exception as e:
+            QMessageBox.critical(self, "Error", f"Failed to load project:\n{e}")
+            return
+        if not self._quellen_suchen(project_data, filename):
+            print("[INFO] Loading the project was cancelled (source files not found).")
+            return
+
         # Das Laden dauert bei grossen Quelldateien zehn Sekunden und mehr -
         # ohne Rueckmeldung sieht die App dabei aus, als waere sie abgestuerzt.
         # Deshalb ein Fenster, das sagt, woran gerade gearbeitet wird.
@@ -11844,8 +12021,8 @@ class MainWindow(QMainWindow):
         QApplication.processEvents()
         try:
             ladefenster.schritt("Reading project file…")
-            with open(filename, "r", encoding="utf-8") as f:
-                project_data = json.load(f)
+            # project_data ist oben schon gelesen (und ggf. mit den neuen
+            # Pfaden der Quelldateien versehen).
 
             
                 
@@ -12286,6 +12463,28 @@ class MainWindow(QMainWindow):
             )
             return
 
+        # --- 3) bis 7) auf die Videolaenge kuerzen (auch fuer Export2GoPro) ---
+        final_truncated, _start, fehler = self._gpx_auf_videolaenge(gpx_data)
+        if fehler:
+            QMessageBox.warning(self, "Truncation", fehler)
+            return
+
+        # --- 8) Speichern (NUR die gekürzte & interpolierte Liste) ---
+        self._save_gpx_to_file(final_truncated, out_path)
+
+        # --- 9) Fertigmeldung ---
+        QMessageBox.information(self, "Done", f"GPX saved as '{out_path}'.")
+
+    def _gpx_auf_videolaenge(self, gpx_data):
+        """Die GPX-Punkte auf das exportierte Video zuschneiden.
+
+        Herausgeloest aus on_save_gpx_clicked (7.07), unveraendert: Save GPX
+        und Export2GoPro (core/export2gopro) benutzen dieselben Punkte.
+        Rueckgabe (punkte, videostart, None) oder (None, None, fehlertext).
+        videostart ist die Zeit, die im Video bei 0 s liegt.
+        """
+        from datetime import timedelta
+
         # --- 3) Nullpunkt (Video-Start) bestimmen ---
         try:
             shift = get_gpx_video_shift()
@@ -12303,8 +12502,7 @@ class MainWindow(QMainWindow):
                 break
 
         if first_positive_index >= len(gpx_data):
-            QMessageBox.warning(self, "Truncation", "No GPX points with positive time found!")
-            return
+            return None, None, "No GPX points with positive time found!"
 
         # --- 5) START exakt auf t=0 setzen (bei vorne-Sync) + grauen Vorlauf entfernen ---
         # Falls der erste nicht-graue Punkt bereits > 0 liegt, interpolieren wir exakt t=0 zwischen dem letzten grauen (A) und dem ersten >=0 (B)
@@ -12332,8 +12530,7 @@ class MainWindow(QMainWindow):
             truncated = gpx_data[first_positive_index:]
 
         if len(truncated) < 2:
-            QMessageBox.warning(self, "Truncation", "After shortening to positive time, no meaningful GPX remains!")
-            return
+            return None, None, "After shortening to positive time, no meaningful GPX remains!"
 
         # --- 6) finale Videolänge (Exportlänge) holen ---
         # Bevorzugt deine interne Berechnung (wie in der Infozeile). Fallback: Summe video_durations - Cuts.
@@ -12369,8 +12566,7 @@ class MainWindow(QMainWindow):
                 break
 
         if last_valid_index < 0:
-            QMessageBox.warning(self, "Truncation", "After shortening to the video length, no meaningful GPX remains!")
-            return
+            return None, None, "After shortening to the video length, no meaningful GPX remains!"
 
         final_truncated = truncated[:last_valid_index + 1]
 
@@ -12395,14 +12591,80 @@ class MainWindow(QMainWindow):
                 final_truncated[-1] = adjusted_pt
 
         if len(final_truncated) < 2:
-            QMessageBox.warning(self, "Truncation", "After shortening to the video length, no meaningful GPX remains!")
-            return
+            return None, None, "After shortening to the video length, no meaningful GPX remains!"
 
-        # --- 8) Speichern (NUR die gekürzte & interpolierte Liste) ---
-        self._save_gpx_to_file(final_truncated, out_path)
+        return final_truncated, first_gpx_video_time, None
 
-        # --- 9) Fertigmeldung ---
-        QMessageBox.information(self, "Done", f"GPX saved as '{out_path}'.")
+    def _export2gopro_ziel(self):
+        """Ordner und GoPro-Nummer fuer Export2GoPro waehlen.
+
+        Die LRV wird nur ueber das GoPro-Schema gefunden
+        (GX123456.MP4 <-> GL123456.LRV, gemessen 27.12.2026). Vorgabe ist
+        999999 - so hoch zaehlt keine Kamera. Ist die Nummer im Ordner schon
+        vergeben (MP4 oder LRV), wird nach einer anderen gefragt;
+        ueberschrieben wird nie etwas.
+        Rueckgabe (mp4_pfad, lrv_pfad) oder None (abgebrochen).
+        """
+        from core import export2gopro
+        s = QSettings("KVRouite", "KVRouite")
+        start = s.value("export2gopro/ordner", "", type=str)
+        if not start or not os.path.isdir(start):
+            start = os.path.dirname(self.playlist[0]) if self.playlist else ""
+        ordner = QFileDialog.getExistingDirectory(
+            self, "Export2GoPro - choose the output folder", start)
+        if not ordner:
+            return None
+        s.setValue("export2gopro/ordner", ordner)
+
+        nummer = export2gopro.NUMMER_VORGABE
+        while not export2gopro.nummer_frei(ordner, nummer):
+            mp4, lrv = export2gopro.gopro_namen(ordner, nummer)
+            vorschlag = export2gopro.freie_nummer(ordner, nummer) or 1
+            nummer, ok = QInputDialog.getInt(
+                self, "Export2GoPro - number already used",
+                f"{os.path.basename(mp4)} or {os.path.basename(lrv)} already "
+                f"exists in\n{ordner}\n\nNothing is overwritten. Please choose "
+                "another number (the low-res file is only found by the "
+                "GoPro naming GX######.MP4 / "
+                "GL######.LRV):", vorschlag, 1, 999999)
+            if not ok:
+                return None
+        mp4, lrv = export2gopro.gopro_namen(ordner, nummer)
+        print(f"[Export2GoPro] Output: {mp4} + {os.path.basename(lrv)}")
+        return mp4, lrv
+
+    def _export2gopro_cfg(self):
+        """Die Angaben fuer Export2GoPro im Export-Auftrag.
+
+        Punkte relativ zum Videoanfang (wie die gespeicherte GPX), die
+        Startzeit in UTC und die erste Quelldatei - ist sie eine GoPro,
+        werden ihre Kennungen (FIRM, CAME, ...) uebernommen.
+        Rueckgabe: dict, oder None = nicht moeglich (die Meldung ist dann
+        schon gezeigt).
+        """
+        gpx_data = getattr(self.gpx_widget.gpx_list, "_gpx_data", [])
+        punkte, start, fehler = None, None, None
+        if not self.playlist:
+            fehler = "No videos in playlist."
+        elif not gpx_data:
+            fehler = "No GPX loaded - the GoPro telemetry is built from the GPX."
+        else:
+            punkte, start, fehler = self._gpx_auf_videolaenge(gpx_data)
+        if fehler:
+            QMessageBox.warning(self, "Export2GoPro",
+                                "Export2GoPro is not possible:\n" + fehler)
+            return None
+        # Modulweit ist "datetime" die Klasse (from datetime import datetime).
+        from datetime import timezone
+        relativ = [[(p["time"] - start).total_seconds(), p["lat"], p["lon"],
+                    p.get("ele", 0.0) or 0.0] for p in punkte]
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        return {
+            "start_utc": start.astimezone(timezone.utc).isoformat(),
+            "punkte": relativ,
+            "quelle": self.playlist[0] if self.playlist else "",
+        }
 
                 
     def _on_show_temp_dir(self):

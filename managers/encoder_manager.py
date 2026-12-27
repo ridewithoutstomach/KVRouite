@@ -479,7 +479,8 @@ class EncoderDialog(QDialog):
             return
         super().closeEvent(event)
 
-    def run_encoding(self, json_path: str, ziel: str = None):
+    def run_encoding(self, json_path: str, ziel: str = None,
+                     ausgabe: str = None):
         """
         1) Wir lesen json_path => c
         2) Zeigen ein QFileDialog, damit User final_out wählt (optional).
@@ -491,6 +492,10 @@ class EncoderDialog(QDialog):
         - der Hoerausschnitt einer Stelle (mainwindow._stelle_anhoeren)
         rendert so still in eine Datei, und dieser Dialog schliesst sich
         danach selbst. Rueckgabe True, wenn die Datei geschrieben wurde.
+
+        ausgabe: fester Zielpfad ohne Dateiauswahl, sonst wie ein normaler
+        Export (Export2GoPro: GX999999.MP4, schon vorher gewaehlt). Existiert
+        die Datei inzwischen, wird abgebrochen - ueberschrieben wird nie.
         """
         # 1) JSON lesen
         with open(json_path, "r", encoding="utf-8") as f:
@@ -499,6 +504,18 @@ class EncoderDialog(QDialog):
         # 2) Dateiauswahl => final_out
         if ziel:
             chosen_out = ziel
+        elif ausgabe:
+            chosen_out = ausgabe
+            lrv = (c.get("export2gopro") or {}).get("lrv")
+            for pfad in (chosen_out, lrv):
+                if pfad and os.path.exists(pfad):
+                    QMessageBox.warning(
+                        self, "Export stopped",
+                        f"{os.path.basename(pfad)} already exists - "
+                        "nothing is overwritten.\nPlease start the export "
+                        "again and choose another number.")
+                    self._on_new_text(f"[CANCELED] {pfad} already exists.\n")
+                    return False
         else:
             default_out = c.get("final_output", "final.mp4")
             chosen_out, _ = QFileDialog.getSaveFileName(
@@ -561,10 +578,36 @@ class EncoderDialog(QDialog):
                     self.close()
                     return os.path.isfile(chosen_out)
 
+                # Export2GoPro: GPS-Telemetrie und GoPro-Kennungen in die
+                # fertige Datei (core/export2gopro). Scheitert das, bleibt
+                # das Video trotzdem gueltig - nur ohne Telemetrie.
+                gopro = c.get("export2gopro")
+                fertig_text = "Video exported successfully!"
+                if gopro:
+                    ok_mp4, ok_lrv = self._export2gopro(chosen_out, gopro)
+                    if not ok_mp4:
+                        QMessageBox.warning(
+                            self, "Export2GoPro",
+                            "The video was exported, but the GoPro telemetry "
+                            "could not be added. See the log for details.")
+                    elif gopro.get("lrv") and not ok_lrv:
+                        QMessageBox.warning(
+                            self, "Export2GoPro",
+                            "The video was exported with GoPro telemetry, "
+                            "but the low-res file (LRV) could not be "
+                            "created. See the log for details.")
+                    if ok_mp4:
+                        fertig_text = (
+                            "Export2GoPro finished:\n\n"
+                            f"{os.path.basename(chosen_out)}"
+                            + (f"\n{os.path.basename(gopro['lrv'])}"
+                               if ok_lrv else "")
+                            + f"\n\nin {os.path.dirname(chosen_out)}")
+
                 QMessageBox.information(
                      self,
                     "Done",
-                    "Video exported successfully!"
+                    fertig_text
                 )
                 
                 for file in os.listdir(MY_GLOBAL_TMP_DIR):
@@ -588,6 +631,46 @@ class EncoderDialog(QDialog):
             except Exception as e:
                 print(f"[ERROR] {e}")
         
+
+    def _export2gopro(self, mp4_pfad, gopro):
+        """Telemetrie in die MP4 einbauen, dann die LRV rendern und ihr
+        dieselbe Telemetrie geben. Rueckgabe (mp4_ok, lrv_ok); Fehler gehen
+        ins Log, das exportierte Video bleibt in jedem Fall."""
+        import datetime
+        from core import export2gopro
+        try:
+            print("[Export2GoPro] Adding GPS telemetry and GoPro identity ...")
+            start = datetime.datetime.fromisoformat(gopro["start_utc"])
+            punkte = [tuple(map(float, p)) for p in gopro.get("punkte", [])]
+            quelle = gopro.get("quelle") or ""
+            kennungen = export2gopro.quell_kennungen(quelle) if quelle else {}
+            if kennungen:
+                print(f"[Export2GoPro] GoPro identity taken from "
+                      f"{os.path.basename(quelle)}")
+            export2gopro.einbauen(mp4_pfad, punkte, start, kennungen)
+        except Exception as e:
+            print(f"[Export2GoPro][ERROR] {e}")
+            return False, False
+
+        lrv = gopro.get("lrv")
+        if not lrv:
+            return True, False
+        try:
+            print(f"[Export2GoPro] Creating low-res file "
+                  f"{os.path.basename(lrv)} ...")
+            self._laeuft = True
+            self._abbruch_gewuenscht = False
+            try:
+                export2gopro.lrv_erzeugen(mp4_pfad, lrv,
+                                          abbruch=self._abbruch_pruefen,
+                                          pumpen=QApplication.processEvents)
+            finally:
+                self._laeuft = False
+            export2gopro.einbauen(lrv, punkte, start, kennungen)
+            return True, True
+        except Exception as e:
+            print(f"[Export2GoPro][ERROR] {e}")
+            return True, False
 
     def _on_new_text(self, text: str):
         """Callback pro print-Ausgabe => wir hängen ans Textfeld an."""
