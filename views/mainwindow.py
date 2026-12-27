@@ -9725,12 +9725,24 @@ class MainWindow(QMainWindow):
                 dateien=len(self.playlist),
                 sprechstellen=(anzahl, sekunden) if anzahl else None,
                 fahrzeugstellen=len(self._fahrzeugstellen_global()),
-                export2gopro=bool(gopro))
+                export2gopro=bool(gopro),
+                gopro_punkte=gopro.get("punkte") if gopro else None)
             ergebnis = frage.exec()
             # Die drei Schalter koennen dort umgestellt worden sein.
             self._sprechstellen_bedienung_nachziehen()
             if ergebnis != QDialog.Accepted:
                 return
+            # Geschwindigkeit (Export2GoPro, 7.08): Video und GPS werden um
+            # denselben Faktor beschleunigt. Nicht mit 360 - dessen
+            # Blickverlauf haengt an den Zeitstempeln der Quelle.
+            if gopro and frage.faktor > 1.0:
+                if (self._blick360_export_cfg(fuer_export=True) or {}).get("enabled"):
+                    QMessageBox.information(
+                        self, "Export2GoPro",
+                        "A speed factor above 1.00 x is not available for 360 "
+                        "videos. Please set the factor to 1.00 x.")
+                    return
+                gopro["faktor"] = float(frage.faktor)
         else:
             msg = QMessageBox(self)
             msg.setWindowTitle("Are you sure?")
@@ -9900,6 +9912,13 @@ class MainWindow(QMainWindow):
                     return
                 ausgabe, gopro["lrv"] = namen
                 export_data["export2gopro"] = gopro
+                # Beschleunigt: ganzes Bild schneller, ohne Ton - dann auch
+                # keine Tonbearbeitung (Voice Remover, Verkehr) vorab.
+                if gopro.get("faktor", 1.0) > 1.0:
+                    export_data["speed"] = gopro["faktor"]
+                    export_data["audio"] = False
+                    export_data["voice"] = False
+                    export_data["traffic"] = False
 
             
             #temp_dir = tempfile.gettempdir()

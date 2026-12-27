@@ -37,9 +37,11 @@ etwa so lang wie der Ton, dazu das Auslesen jeder Datei.
 """
 
 from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QGridLayout, QGroupBox, QLabel, QCheckBox,
-    QPushButton, QDialogButtonBox, QHBoxLayout
+    QPushButton, QDialogButtonBox, QHBoxLayout, QSlider, QDoubleSpinBox,
+    QSpinBox, QLineEdit
 )
 
 from core import encoder_presets
@@ -51,14 +53,20 @@ class ExportBestaetigung(QDialog):
     """Rueckgabe wie QDialog.exec(): Accepted heisst Export starten."""
 
     def __init__(self, parent=None, gesamt_sekunden=0.0, dateien=1,
-                 sprechstellen=None, fahrzeugstellen=0, export2gopro=False):
+                 sprechstellen=None, fahrzeugstellen=0, export2gopro=False,
+                 gopro_punkte=None):
         """sprechstellen: (Anzahl, Sekunden) der markierten Stellen, oder
         None wenn keine gesetzt sind - dann trennt der Voice Remover im
         ganzen behaltenen Material.
         export2gopro: aufgerufen ueber das Menue "Export2GoPro..." - dann
-        steht ein Hinweis auf die GoPro-Telemetrie im Fenster."""
+        steht ein Hinweis auf die GoPro-Telemetrie im Fenster, und es gibt
+        die Geschwindigkeit (gopro_punkte: die GPX-Punkte des Exports,
+        [(rel_s, lat, lon, ele), ...], fuer die Kennzahlen).
+        Nach Accepted steht der gewaehlte Faktor in self.faktor."""
         super().__init__(parent)
         self._export2gopro = bool(export2gopro)
+        self._punkte = list(gopro_punkte or [])
+        self.faktor = 1.0
         self.setWindowTitle("Export2GoPro - Encode-Mode" if self._export2gopro
                             else "Export - Encode-Mode")
         self.settings = QSettings("KVRouite", "KVRouite")
@@ -123,6 +131,7 @@ class ExportBestaetigung(QDialog):
             gopro_info.setWordWrap(True)
             glayout.addWidget(gopro_info)
             aussen.addWidget(gopro_gruppe)
+            aussen.addWidget(self._tempo_gruppe_bauen())
 
         # Lite: Tonspur und Daempfer gehen ueberall, nur "Remove voices"
         # braucht das Voice-Zusatzpaket - ohne es bleibt der Schalter grau.
@@ -186,7 +195,156 @@ class ExportBestaetigung(QDialog):
         self._fuell_pct = int(w.get("traffic_fill_pct", 100))
         self._schalter_nachziehen()
 
+    # ------------------------------------------------- Geschwindigkeit (7.08)
+    def _tempo_gruppe_bauen(self):
+        """Faktor (Regler und Feld), Ziellaenge, Grenze und die Kennzahlen.
+
+        Es gibt bewusst keine feste Hoechstlaenge: die erlaubte Videolaenge
+        der Plattformen aendert sich. Man sieht, was der Faktor aus der
+        Fahrt macht, und entscheidet selbst."""
+        from core import export2gopro
+        self._e2g = export2gopro
+        gruppe = QGroupBox("Speed (video and GPS together)", self)
+        grid = QGridLayout(gruppe)
+
+        self.tempo_regler = QSlider(Qt.Horizontal, gruppe)
+        self.tempo_regler.setRange(int(export2gopro.FAKTOR_MIN * 100),
+                                   int(export2gopro.FAKTOR_MAX * 100))
+        self.tempo_feld = QDoubleSpinBox(gruppe)
+        self.tempo_feld.setRange(export2gopro.FAKTOR_MIN, export2gopro.FAKTOR_MAX)
+        self.tempo_feld.setSingleStep(0.05)
+        self.tempo_feld.setDecimals(2)
+        self.tempo_feld.setSuffix(" x")
+        grid.addWidget(QLabel("Factor:", gruppe), 0, 0)
+        grid.addWidget(self.tempo_regler, 0, 1)
+        grid.addWidget(self.tempo_feld, 0, 2)
+
+        # Ziellaenge in ganzen Minuten - genauer braucht es niemand, und
+        # "89" tippt sich leichter als "1:29:00".
+        self.ziel_feld = QSpinBox(gruppe)
+        self.ziel_feld.setRange(1, 9999)
+        self.ziel_feld.setSuffix(" min")
+        self.ziel_feld.setToolTip("Enter the wanted video length in minutes "
+                                  "and press Set; the factor is calculated "
+                                  "from it.")
+        try:
+            self.ziel_feld.setValue(int(self.settings.value(
+                "export2gopro/ziel_min", 89)))
+        except (TypeError, ValueError):
+            self.ziel_feld.setValue(89)
+        ziel_knopf = QPushButton("Set", gruppe)
+        grid.addWidget(QLabel("Target length:", gruppe), 1, 0)
+        grid.addWidget(self.ziel_feld, 1, 1)
+        grid.addWidget(ziel_knopf, 1, 2)
+
+        self.grenze_feld = QSpinBox(gruppe)
+        self.grenze_feld.setRange(5, 300)
+        self.grenze_feld.setSuffix(" km/h")
+        self.grenze_feld.setToolTip("Stretches faster than this are listed "
+                                    "below. Only a hint, nothing is limited.")
+        grid.addWidget(QLabel("Mark speeds above:", gruppe), 2, 0)
+        grid.addWidget(self.grenze_feld, 2, 1)
+
+        self.tempo_info = QLabel("", gruppe)
+        self.tempo_info.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.tempo_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        grid.addWidget(self.tempo_info, 3, 0, 1, 3)
+        grid.setColumnStretch(1, 1)
+
+        try:
+            faktor = float(self.settings.value("export2gopro/faktor", 1.0))
+        except (TypeError, ValueError):
+            faktor = 1.0
+        try:
+            grenze = int(self.settings.value("export2gopro/grenze_kmh", 65))
+        except (TypeError, ValueError):
+            grenze = 65
+        self.grenze_feld.setValue(grenze)
+        self._tempo_setzen(faktor)
+
+        self.tempo_regler.valueChanged.connect(
+            lambda w: self._tempo_setzen(w / 100.0))
+        self.tempo_feld.valueChanged.connect(self._tempo_setzen)
+        self.grenze_feld.valueChanged.connect(lambda _w: self._tempo_anzeigen())
+        ziel_knopf.clicked.connect(self._auf_ziel)
+        # Nur Set oder Enter - nicht beim blossen Verlassen des Feldes, sonst
+        # ueberschriebe es einen am Regler gewaehlten Faktor.
+        self.ziel_feld.lineEdit().returnPressed.connect(self._auf_ziel)
+        return gruppe
+
+    def _tempo_setzen(self, faktor):
+        e = self._e2g
+        faktor = round(min(max(float(faktor), e.FAKTOR_MIN), e.FAKTOR_MAX), 2)
+        self.faktor = faktor
+        for w, wert in ((self.tempo_regler, int(round(faktor * 100))),
+                        (self.tempo_feld, faktor)):
+            w.blockSignals(True)
+            w.setValue(wert)
+            w.blockSignals(False)
+        self._tempo_anzeigen()
+        if hasattr(self, "_voice_ok"):          # erst nach dem Aufbau
+            self._schalter_nachziehen()
+
+    @staticmethod
+    def _zeit(sek):
+        sek = int(round(sek))
+        return f"{sek // 3600}:{sek % 3600 // 60:02d}:{sek % 60:02d}"
+
+    def _auf_ziel(self):
+        sek = self.ziel_feld.value() * 60.0
+        laenge = self._laenge_roh()
+        if sek <= 0 or laenge <= 0:
+            return
+        # Aufrunden auf 0,01: das Video soll die Ziellaenge nicht
+        # ueberschreiten (abgerundet wurden aus 1:29:00 sonst 1:29:16).
+        import math
+        self._tempo_setzen(math.ceil(laenge / sek * 100 - 1e-9) / 100)
+
+    def _laenge_roh(self):
+        if len(self._punkte) >= 2:
+            return self._punkte[-1][0] - self._punkte[0][0]
+        return self._gesamt
+
+    def _tempo_anzeigen(self):
+        f = self.faktor
+        grenze = self.grenze_feld.value()
+        w = self._e2g.tempo_werte(self._punkte, f, grenze) if self._punkte else None
+        if w is None:
+            self.tempo_info.setText(
+                f"Video length   {self._zeit(self._gesamt)} -> "
+                f"{self._zeit(self._gesamt / f)}")
+            return
+        zeilen = [
+            f"Video length   {self._zeit(w['dauer_roh'])} -> {self._zeit(w['dauer'])}",
+            f"Average speed  {w['schnitt_kmh']:.0f} km/h",
+            f"95 % below     {w['p95_kmh']:.0f} km/h",
+            f"Highest (5 s)  {w['max_kmh']:.0f} km/h",
+        ]
+        if w["abschnitte"]:
+            zeilen.append(
+                f"Above {grenze} km/h  {w['abschnitte']} stretch(es), together "
+                f"{self._zeit(w['ueber_s'])} ({w['ueber_anteil'] * 100:.0f} %)")
+            beginn, dauer = w["laengster"]
+            zeilen.append(f"  longest      {self._zeit(dauer)} from "
+                          f"{self._zeit(beginn)} in the video")
+        else:
+            zeilen.append(f"Above {grenze} km/h  none")
+        if f > 1.0:
+            zeilen.append("No audio track at a factor above 1.00 x.")
+        self.tempo_info.setText("\n".join(zeilen))
+
     def _schalter_nachziehen(self, *_a):
+        # Beschleunigt gibt es keinen Ton (managers/ges_encoder_manager.
+        # _beschleunigen) - die Schalter werden dann grau.
+        schneller = self._export2gopro and self.faktor > 1.0
+        self.audio_check.setEnabled(not schneller)
+        if schneller:
+            self.traffic_check.setEnabled(False)
+            self.voice_check.setEnabled(False)
+            self.audio_info.setText("off - no audio at a speed factor above 1.00 x")
+            self.traffic_info.setText("")
+            self.voice_info.setText("")
+            return
         audio = self.audio_check.isChecked()
         self.traffic_check.setEnabled(audio)
         self.voice_check.setEnabled(audio and self._voice_ok)
@@ -246,4 +404,8 @@ class ExportBestaetigung(QDialog):
         self.settings.setValue("encoder/traffic", 1 if self.traffic_check.isChecked() else 0)
         if self._voice_ok:
             self.settings.setValue("encoder/voice", 1 if self.voice_check.isChecked() else 0)
+        if self._export2gopro:
+            self.settings.setValue("export2gopro/faktor", self.faktor)
+            self.settings.setValue("export2gopro/grenze_kmh", self.grenze_feld.value())
+            self.settings.setValue("export2gopro/ziel_min", self.ziel_feld.value())
         self.accept()

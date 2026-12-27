@@ -92,6 +92,10 @@ class GesRenderAbgebrochen(GesRenderError):
 Gst = GES = GLib = GstPbutils = GstController = GstVideo = None
 NS = 1_000_000_000
 
+# Zuordnung Ausgabezeit -> Rohzeit/Datei des letzten Timeline-Aufbaus,
+# gesetzt in _timeline_bauen(); gelesen von Export2GoPro (encoder_manager).
+LETZTE_ZUORDNUNG = None
+
 
 def _lade_gst():
     global Gst, GES, GLib, GstPbutils, GstController, GstVideo
@@ -1020,6 +1024,18 @@ def _timeline_bauen(quellen, skip_list, overlay_list, breite, hoehe, fps_n, fps_
             f"on {fuellebenen} layer(s) at "
             f"{verkehr_cfg.get('fuell_anteil', verkehr.FUELL_ANTEIL_VORGABE)} %, "
             + (f"low-passed at {hz} Hz" if hz else "unfiltered"))
+
+    # Fuer Export2GoPro (core/export2gopro): welche Ausgabesekunde aus
+    # welcher Rohsekunde und Datei stammt - damit die Bewegungsdaten der
+    # Original-GoPros passend zu den Schnitten uebernommen werden. Nur
+    # gemerkt, am Render aendert das nichts.
+    global LETZTE_ZUORDNUNG
+    LETZTE_ZUORDNUNG = {
+        "stuecke": [[roh_von, roh_bis, out_ns / NS]
+                    for roh_von, roh_bis, out_ns in abbildung],
+        "dateien": [[pfad, a / NS, b / NS]
+                    for pfad, (a, b) in zip(quellen.pfade, quellen.grenzen)],
+    }
     return timeline, gesamt
 
 
@@ -1157,6 +1173,56 @@ def _zahl(wert, gross, klein):
         return int(round(eval(text, {"__builtins__": {}}, umgebung)))
     except Exception:
         return 0
+
+
+def _beschleunigen(timeline, faktor, log):
+    """Die fertige Timeline um `faktor` beschleunigen (Export2GoPro, 7.08).
+
+    Der Aufbau (_timeline_bauen) bleibt unveraendert; danach bekommt jeder
+    Bildclip einen Zeit-Effekt, Lage und Laenge werden durch den Faktor
+    geteilt. Blenden- und Overlay-Rampen liegen in der Zeit des Clips selbst
+    und stimmen deshalb weiter. Der Ton faellt weg (Spur entfernt).
+
+    Effekt: "identity single-segment=true ! videorate", nicht videorate
+    allein. Mit einem inpoint > 0 teilt videorate den Segmentstart durch
+    den Faktor, die Zeitstempel der Bilder aber nicht - es zeigt dann bis
+    zum Aufholen das erste Bild (gemessen 27.12.2026, GES 1.28.6: 30 s ab
+    Sekunde 60 mit Faktor 3 ergaben 10 s Standbild). identity mit
+    single-segment laesst die Zeit vorher bei 0 beginnen; damit zeigte
+    Ausgabesekunde 5 Quellsekunde 75 und 9,5 Quellsekunde 88,5.
+    Rueckgabe: neue Gesamtlaenge in ns.
+    """
+    for spur in list(timeline.get_tracks()):
+        if spur.get_property("track-type") == GES.TrackType.AUDIO:
+            timeline.remove_track(spur)
+    clips = []
+    for ebene in timeline.get_layers():
+        for clip in ebene.get_clips():
+            clips.append((clip.get_start(), ebene, clip))
+    clips.sort(key=lambda e: e[0])
+    bild = 0
+    for start, ebene, clip in clips:
+        if not clip.find_track_elements(None, GES.TrackType.VIDEO, GES.Source):
+            ebene.remove_clip(clip)          # nur Ton - gibt es nicht mehr
+            continue
+        # Erst kuerzen, dann den Effekt: mit dem Effekt allein waere der
+        # Clip bei voller Laenge zu lang fuer sein Material.
+        clip.set_duration(max(1, int(round(clip.get_duration() / faktor))))
+        effekt = GES.Effect.new("identity single-segment=true ! videorate")
+        if not clip.add(effekt):
+            raise GesRenderError("Speed effect could not be attached")
+        effekt.set_child_property("rate", float(faktor))
+        if not clip.set_start(int(round(start / faktor))):
+            raise GesRenderError("Clip could not be moved for the speed change")
+        bild += 1
+    timeline.commit_sync()
+    global LETZTE_ZUORDNUNG
+    if LETZTE_ZUORDNUNG is not None:
+        LETZTE_ZUORDNUNG["faktor"] = float(faktor)
+    gesamt = timeline.get_duration()
+    log(f"[GES] Speed x{faktor:.2f}: {bild} clip(s), new length "
+        f"{gesamt / NS:.3f}s, no audio")
+    return gesamt
 
 
 def _auf_ausgabe(rohzeit, abbildung):
@@ -1939,6 +2005,11 @@ def ges_xfade_main(cfg_path, abbruch=None):
     # Aeltere Konfigurationen kennen die Schluessel nicht - dann ohne Ton,
     # wie bis 6.14.
     audio_kbps = int(cfg.get("audio_kbps", 128) or 128) if cfg.get("audio") else None
+    # Export2GoPro mit Geschwindigkeit (ab 7.08): Faktor > 1 beschleunigt
+    # das fertige Bild, siehe _beschleunigen(). Ton gibt es dann keinen.
+    faktor = max(1.0, float(cfg.get("speed", 1.0) or 1.0))
+    if faktor > 1.0:
+        audio_kbps = None
 
     log = print
     log("[GES] Render engine: GStreamer Editing Services (second path)")
@@ -2154,6 +2225,8 @@ def ges_xfade_main(cfg_path, abbruch=None):
                                           breite, hoehe, fps_n, fps_d, log,
                                           blicke, merge_fades, verkehr_cfg,
                                           kurve, rolls)
+    if faktor > 1.0:
+        gesamt_ns = _beschleunigen(timeline, faktor, log)
     profil = _profil(encoder, hw_encode, crf, preset, bitrate_mbps, log,
                      audio_kbps,
                      EINGANGSFORMAT_360 if ist_360 else None)

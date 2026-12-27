@@ -8,6 +8,74 @@ Versions up to and including 5.0 are documented in the GitHub releases only.
 
 ---
 
+## 7.08 - unreleased
+
+### Added
+
+**Export2GoPro: motion data from the original GoPro files**
+
+Export2GoPro (7.07) built the telemetry from the GPX alone, so it had GPS
+but no motion data. Software that rates the stabilization from the
+telemetry gave such a file 0 of 5 stars, although the picture was the same
+stabilized picture as in the camera file. A test file with the same video
+and the motion streams of a real GoPro got 3.6 stars, the original file
+3.7.
+
+Export2GoPro now takes all streams except GPS (accelerometer, gyroscope,
+camera and image orientation, gravity vector, exposure, ...) from the
+original GoPro files, packet by packet and matching the cuts: every second
+of the export gets the data of the source second its picture comes from.
+The export remembers for this which output time comes from which source
+time and file, including crossfades. Time stamps are converted to the
+export. GPS still comes from the GPX, now in the format of the source
+camera: a HERO11 writes GPS5 and GPS9, HERO13, MAX 2 and MISSION 1 write
+GPS9 only. The camera name is taken from the telemetry of the source. The
+low-res file (LRV) gets the same telemetry. Sources without GoPro telemetry
+get GPS only, as before, and the log says that no motion data is
+available. Checked with a MISSION 1 file, two kept stretches and a
+crossfade: export second 0 carries source second 60, export second 40
+(after the cut 100-200 s) source second 200; the file reads as MISSION 1
+with GPS9.
+
+**Export2GoPro: speed factor for video and GPS**
+
+Long rides make long videos, and some platforms limit the video length.
+The Export2GoPro window now has a section "Speed": a factor from 1.00 x to
+4.00 x (slider or field), or a target length in minutes (e.g. 89 min, then
+Set) from which the factor is calculated (rounded up, so the video does not
+get longer than the target). Below it KVRouite shows what the factor does to the ride, from the
+GPX of the export, averaged over 5 s: new video length, average speed, the
+speed 95 % of the time stays below, the highest speed, and the stretches
+above a speed you choose (default 65 km/h): how many, together how long,
+and the longest one with its position in the video. There is deliberately
+no fixed maximum length; the limits of the platforms change.
+
+Video and GPS are always accelerated by the same factor: the GPS times are
+compressed, so video length and GPS length stay equal and the speeds rise
+accordingly. The motion data (gyro, accelerometer, ...) of every output
+second come from the source second its picture comes from. A factor above
+1.00 x exports without audio, and the audio switches are greyed out; it is
+not available for 360 videos. The normal export is unchanged.
+
+Technically the finished timeline is accelerated afterwards: every picture
+clip gets a time effect, its position and length are divided by the
+factor; cuts, crossfades and overlays keep their place. The effect is
+"identity single-segment=true ! videorate", not videorate alone: with a
+clip that does not start at second 0 of its file, videorate alone showed a
+still picture (GES 1.28.6, Windows). Checked with a MISSION 1 file, two
+kept stretches with a crossfade and factor 3: 80 s became 26.7 s with 801
+frames; output seconds 5, 12, 15 and 25 show source seconds 75, 96, 205 and
+235 (after the cut), the motion data and the GPS match the same seconds.
+
+### Changed
+
+**Export2GoPro without GoPro source: MISSION 1 instead of HERO11.** When no
+source video is a GoPro file, the default identity is now a MISSION 1
+(firmware H26.02.02.02.00) with GPS9 only, as current cameras write it.
+Firmware "H26" was not known before and was shown as HERO11.
+
+---
+
 ## 7.07 - 2026-10-24
 
 ### Added

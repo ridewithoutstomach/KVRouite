@@ -635,19 +635,35 @@ class EncoderDialog(QDialog):
     def _export2gopro(self, mp4_pfad, gopro):
         """Telemetrie in die MP4 einbauen, dann die LRV rendern und ihr
         dieselbe Telemetrie geben. Rueckgabe (mp4_ok, lrv_ok); Fehler gehen
-        ins Log, das exportierte Video bleibt in jedem Fall."""
+        ins Log, das exportierte Video bleibt in jedem Fall.
+
+        Die Bewegungsdaten kommen aus den Original-GoPros, zugeordnet ueber
+        die Zuordnung, die der Render eben gemerkt hat."""
         import datetime
         from core import export2gopro
+        from managers import ges_encoder_manager
         try:
             print("[Export2GoPro] Adding GPS telemetry and GoPro identity ...")
             start = datetime.datetime.fromisoformat(gopro["start_utc"])
-            punkte = [tuple(map(float, p)) for p in gopro.get("punkte", [])]
+            # Geschwindigkeit: die GPX wird genau wie das Bild gestaucht -
+            # Punkt bei Sekunde t liegt danach bei t / faktor.
+            faktor = max(1.0, float(gopro.get("faktor", 1.0) or 1.0))
+            punkte = [(float(p[0]) / faktor,) + tuple(map(float, p[1:]))
+                      for p in gopro.get("punkte", [])]
+            if faktor > 1.0:
+                print(f"[Export2GoPro] Speed x{faktor:.2f}: GPS time "
+                      f"compressed like the video")
             quelle = gopro.get("quelle") or ""
             kennungen = export2gopro.quell_kennungen(quelle) if quelle else {}
             if kennungen:
                 print(f"[Export2GoPro] GoPro identity taken from "
                       f"{os.path.basename(quelle)}")
-            export2gopro.einbauen(mp4_pfad, punkte, start, kennungen)
+            zuordnung = ges_encoder_manager.LETZTE_ZUORDNUNG
+            if not zuordnung:
+                print("[Export2GoPro] No time mapping from the render - "
+                      "GPS only, without motion data")
+            telemetrie = export2gopro.einbauen(mp4_pfad, punkte, start,
+                                               kennungen, zuordnung=zuordnung)
         except Exception as e:
             print(f"[Export2GoPro][ERROR] {e}")
             return False, False
@@ -666,7 +682,8 @@ class EncoderDialog(QDialog):
                                           pumpen=QApplication.processEvents)
             finally:
                 self._laeuft = False
-            export2gopro.einbauen(lrv, punkte, start, kennungen)
+            export2gopro.einbauen(lrv, punkte, start, kennungen,
+                                  pakete=telemetrie)
             return True, True
         except Exception as e:
             print(f"[Export2GoPro][ERROR] {e}")
