@@ -36,7 +36,10 @@ Der Zeithinweis beim Voice Remover ist grob: auf der CPU dauert das Trennen
 etwa so lang wie der Ton, dazu das Auslesen jeder Datei.
 """
 
-from PySide6.QtCore import QSettings, Qt
+import math
+import threading
+
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QGridLayout, QGroupBox, QLabel, QCheckBox,
@@ -54,7 +57,8 @@ class ExportBestaetigung(QDialog):
 
     def __init__(self, parent=None, gesamt_sekunden=0.0, dateien=1,
                  sprechstellen=None, fahrzeugstellen=0, export2gopro=False,
-                 gopro_punkte=None):
+                 gopro_punkte=None, gopro_quellen=None, gopro_dauern=None,
+                 gopro_schnitte=None):
         """sprechstellen: (Anzahl, Sekunden) der markierten Stellen, oder
         None wenn keine gesetzt sind - dann trennt der Voice Remover im
         ganzen behaltenen Material.
@@ -62,11 +66,21 @@ class ExportBestaetigung(QDialog):
         steht ein Hinweis auf die GoPro-Telemetrie im Fenster, und es gibt
         die Geschwindigkeit (gopro_punkte: die GPX-Punkte des Exports,
         [(rel_s, lat, lon, ele), ...], fuer die Kennzahlen).
-        Nach Accepted steht der gewaehlte Faktor in self.faktor."""
+        gopro_quellen: die Quelldateien - das Fenster zeigt, ob ihre
+        Gyrodaten genommen oder aus der GPX berechnet werden.
+        gopro_dauern, gopro_schnitte: Laenge jeder Quelldatei und die
+        Schnitte [(von, bis), ...] in Rohsekunden, fuer "Check Score".
+        Nach Accepted steht der gewaehlte Faktor in self.faktor und in
+        self.gyro_aus_gpx, ob die Gyrodaten aus der GPX kommen sollen, in
+        self.lrv_erstellen, ob die LRV dazukommt."""
         super().__init__(parent)
         self._export2gopro = bool(export2gopro)
         self._punkte = list(gopro_punkte or [])
+        self._score_dateien = list(zip(gopro_quellen or [], gopro_dauern or []))
+        self._score_schnitte = list(gopro_schnitte or [])
         self.faktor = 1.0
+        self.gyro_aus_gpx = False
+        self.lrv_erstellen = True
         self.setWindowTitle("Export2GoPro - Encode-Mode" if self._export2gopro
                             else "Export - Encode-Mode")
         self.settings = QSettings("KVRouite", "KVRouite")
@@ -120,16 +134,27 @@ class ExportBestaetigung(QDialog):
 
         # (C) Export2GoPro (Menue, core/export2gopro, ab 7.07): nur Hinweis
         if self._export2gopro:
+            # Breiter, damit die Texte weniger Zeilen brauchen.
+            self.setMinimumWidth(620)
             gopro_gruppe = QGroupBox("Export2GoPro", self)
             glayout = QVBoxLayout(gopro_gruppe)
             gopro_info = QLabel(
                 "After the export, GPS telemetry from the GPX (cut to the "
                 "video, as with Export GPX) and the GoPro identity are added "
-                "to the MP4, and a low-res file (LRV) is created, so that it "
-                "is accepted like a GoPro file. This takes a few seconds; the "
-                "video itself is not changed.", gopro_gruppe)
+                "to the MP4, so that it is accepted like a GoPro file. This "
+                "takes a few seconds; the video itself is not changed.",
+                gopro_gruppe)
             gopro_info.setWordWrap(True)
             glayout.addWidget(gopro_info)
+            self._gyro_bauen(gopro_quellen, gopro_gruppe, glayout)
+            # Bei jedem Export wieder an - wie die anderen Haken hier.
+            self.lrv_check = QCheckBox("Create LRV", gopro_gruppe)
+            self.lrv_check.setToolTip(
+                "The small low-res video every GoPro writes next to its MP4\n"
+                "(GL######.LRV). Without the tick only the MP4 is created.")
+            self.lrv_check.setChecked(True)
+            self.lrv_check.toggled.connect(self._lrv_schalten)
+            glayout.addWidget(self.lrv_check)
             aussen.addWidget(gopro_gruppe)
             aussen.addWidget(self._tempo_gruppe_bauen())
 
@@ -195,6 +220,216 @@ class ExportBestaetigung(QDialog):
         self._fuell_pct = int(w.get("traffic_fill_pct", 100))
         self._schalter_nachziehen()
 
+    # ---------------------------------------------------- Gyrodaten (7.08)
+    def _gyro_bauen(self, quellen, gruppe, layout):
+        """Anzeige, woher die Gyrodaten kommen, und der Haken dazu.
+
+        Es gilt fuer den ganzen Export: alles aus den Metadaten oder alles
+        aus der GPX. Fehlen sie in einer Quelle, geht nur die GPX - der Haken
+        ist dann gesetzt und grau. Er wird bewusst nicht gespeichert."""
+        from core import export2gopro
+        self._gyro_fehlt = export2gopro.ohne_bewegungsdaten(
+            list(dict.fromkeys(quellen or [])))
+        self.gyro_info = QLabel("", gruppe)
+        self.gyro_info.setWordWrap(True)
+        self.gyro_info.setTextFormat(Qt.RichText)
+        layout.addWidget(self.gyro_info)
+        self.gyro_check = QCheckBox("Calculate gyro from the GPX instead of "
+                                    "using the metadata", gruppe)
+        self.gyro_check.setToolTip(
+            "For cameras with bad gyro data. Applies to all videos of this "
+            "export\nand is off again the next time.")
+        if self._gyro_fehlt:
+            self.gyro_check.setChecked(True)
+            self.gyro_check.setEnabled(False)
+        self.gyro_check.toggled.connect(self._gyro_anzeigen)
+        reihe = QHBoxLayout()
+        reihe.addWidget(self.gyro_check)
+        reihe.addStretch(1)
+        reihe.addWidget(self._score_bauen(gruppe))
+        layout.addLayout(reihe)
+        # Platz fuer den laengeren Text freihalten: das offene Fenster
+        # waechst beim Anhaken nicht mit.
+        angehakt = self.gyro_check.isChecked()
+        self.gyro_check.setChecked(True)
+        self.gyro_info.ensurePolished()
+        self.gyro_info.setMinimumHeight(self.gyro_info.heightForWidth(560))
+        self.gyro_check.setChecked(angehakt)
+        self._gyro_anzeigen()
+
+    # ------------------------------------- Stabilization Score (7.09)
+    def _score_bauen(self, gruppe):
+        """Der Knopf "Check Score" (core/stabilitaet).
+
+        Gerechnet wird erst auf Klick: das Lesen der Gyrodaten dauert bei
+        langen Fahrten ein bis zwei Minuten. Gelesene Dateien bleiben bis zum
+        Programmende gemerkt - dann rechnet der Knopf ohne Klick mit. Der
+        Faden schreibt nur in sein lauf-dict, die Anzeige holt es sich per
+        Timer: so kann er ein geschlossenes Fenster nicht mehr treffen."""
+        self._score_lauf = None
+        self._score_werte = {}          # (aus_gpx, faktor) -> Score
+        self._score_roh = None          # (hz, werte) der Metadaten, geschnitten
+        self.score_knopf = QPushButton("Check Score", gruppe)
+        self.score_knopf.setAutoDefault(False)
+        self.score_knopf.setMinimumWidth(150)
+        self.score_knopf.setToolTip(
+            "Estimates the Stabilization Score of the Rouvy Route Creator "
+            "for this export\n(minimum 2.5). It is an estimate, the real "
+            "score can differ.\nWith metadata the source videos are read "
+            "first; this can take a few minutes.\nClick again to stop.")
+        self.score_knopf.setEnabled(bool(self._score_dateien))
+        self.score_knopf.clicked.connect(self._score_klick)
+        self._score_takt = QTimer(self)
+        self._score_takt.setInterval(150)
+        self._score_takt.timeout.connect(self._score_abholen)
+        # Beim Ziehen am Regler erst rechnen, wenn er kurz steht.
+        self._score_warten = QTimer(self)
+        self._score_warten.setSingleShot(True)
+        self._score_warten.setInterval(200)
+        self._score_warten.timeout.connect(self._score_sofort)
+        self.finished.connect(lambda _e: self._score_stopp())
+        return self.score_knopf
+
+    def _score_text(self, text, farbe=""):
+        self.score_knopf.setText(text)
+        self.score_knopf.setStyleSheet(
+            f"color: white; background: {farbe}; font-weight: bold; "
+            "padding: 4px 10px; border-radius: 4px;" if farbe else "")
+
+    def _score_stopp(self):
+        if self._score_lauf:
+            self._score_lauf["stopp"].set()
+            self._score_lauf = None
+        self._score_takt.stop()
+        self._score_warten.stop()
+
+    def _score_anzeigen(self):
+        """Nach jeder Aenderung (Haken, Faktor): Wert zeigen, falls bekannt."""
+        if not hasattr(self, "_score_warten"):
+            return
+        gpx = self.gyro_check.isChecked()
+        if self._score_lauf:
+            # Metadaten lesen haengt nicht am Faktor - weiterlaufen lassen.
+            if not gpx and not self._score_lauf["gpx"]:
+                return
+            self._score_stopp()
+        self._score_warten.stop()
+        schl = (gpx, self.faktor)
+        if schl in self._score_werte:
+            self._score_zeigen(self._score_werte[schl])
+            return
+        self._score_text("Check Score")
+        if not gpx and self._score_dateien:
+            self._score_warten.start()
+
+    def _score_zeigen(self, wert):
+        from core import stabilitaet
+        if wert is None:
+            self._score_text("Score: n/a")
+            return
+        wert = round(wert, 1)
+        self._score_text(f"Score: ~{wert:.1f}", "#2e7d32"
+                         if wert >= stabilitaet.MINDEST else "#c62828")
+
+    def _score_sofort(self):
+        """Metadaten schon gelesen? Dann ohne Klick rechnen (unter 1 s)."""
+        from core import stabilitaet
+        if self._score_lauf or self.gyro_check.isChecked():
+            return
+        try:
+            if self._score_roh is None:
+                if not stabilitaet.ist_gelesen([p for p, _d in self._score_dateien]):
+                    return
+                self._score_roh = stabilitaet.schwenken_quellen(
+                    self._score_dateien, self._score_schnitte)
+            wert = stabilitaet.score(*self._score_roh, self.faktor)
+        except Exception as e:
+            print(f"[Export2GoPro] Score estimate failed: {e}")
+            self._score_text("Score: n/a")
+            return
+        self._score_werte[(False, self.faktor)] = wert
+        self._score_zeigen(wert)
+
+    def _score_klick(self):
+        from core import stabilitaet
+        if self._score_lauf:
+            self._score_stopp()
+            self._score_text("Check Score")
+            return
+        gpx, faktor = self.gyro_check.isChecked(), self.faktor
+        if (gpx, faktor) in self._score_werte:
+            return
+        self._score_warten.stop()
+        dateien, schnitte = self._score_dateien, self._score_schnitte
+        punkte = self._punkte
+        lauf = {"gpx": gpx, "faktor": faktor, "stopp": threading.Event(),
+                "text": "Calculating...", "fertig": False}
+
+        def arbeit():
+            try:
+                if gpx:
+                    gesamt = sum(d for _p, d in dateien)
+                    laenge = sum(b - a for a, b in
+                                 stabilitaet.behalten(gesamt, schnitte))
+                    lauf["wert"] = stabilitaet.score(*stabilitaet.schwenken_gpx(
+                        punkte, laenge, schnitte, gesamt, faktor))
+                else:
+                    lauf["roh"] = stabilitaet.schwenken_quellen(
+                        dateien, schnitte, lauf["stopp"].is_set,
+                        lambda i, n: lauf.update(text=f"Reading {i}/{n}..."))
+            except stabilitaet.Abgebrochen:
+                pass
+            except Exception as e:
+                lauf["fehler"] = str(e)
+            lauf["fertig"] = True
+
+        self._score_lauf = lauf
+        self._score_text(lauf["text"])
+        threading.Thread(target=arbeit, name="kvrouite-score", daemon=True).start()
+        self._score_takt.start()
+
+    def _score_abholen(self):
+        lauf = self._score_lauf
+        if not lauf:
+            self._score_takt.stop()
+            return
+        if not lauf["fertig"]:
+            self._score_text(lauf["text"])
+            return
+        self._score_takt.stop()
+        self._score_lauf = None
+        if "fehler" in lauf:
+            print(f"[Export2GoPro] Score estimate failed: {lauf['fehler']}")
+            self._score_text("Score: n/a")
+        elif lauf["gpx"]:
+            self._score_werte[(True, lauf["faktor"])] = lauf["wert"]
+            self._score_anzeigen()
+        elif "roh" in lauf:
+            self._score_roh = lauf["roh"]
+            self._score_sofort()
+
+    def _lrv_schalten(self, an):
+        self.lrv_erstellen = bool(an)
+
+    def _gyro_anzeigen(self, *_a):
+        self.gyro_aus_gpx = self.gyro_check.isChecked()
+        self._score_anzeigen()
+        if not self.gyro_aus_gpx:
+            self.gyro_info.setText("<b>Gyro: from the metadata of the source "
+                                   "video</b>")
+            self.gyro_info.setStyleSheet("")
+            return
+        grund = ("The source video contains no gyro metadata."
+                 if self._gyro_fehlt else
+                 "The gyro metadata of the source video is NOT used.")
+        self.gyro_info.setText(
+            "<b>Gyro: CALCULATED FROM THE GPX, not from metadata</b><br>"
+            + grund + " The stabilization rating then says nothing about how "
+            "steady the picture really is.")
+        self.gyro_info.setStyleSheet(
+            "background: #fff3cd; color: #664d03; "
+            "border: 1px solid #e0b400; padding: 6px;")
+
     # ------------------------------------------------- Geschwindigkeit (7.08)
     def _tempo_gruppe_bauen(self):
         """Faktor (Regler und Feld), Ziellaenge, Grenze und die Kennzahlen.
@@ -215,7 +450,13 @@ class ExportBestaetigung(QDialog):
         self.tempo_feld.setSingleStep(0.05)
         self.tempo_feld.setDecimals(2)
         self.tempo_feld.setSuffix(" x")
-        grid.addWidget(QLabel("Factor:", gruppe), 0, 0)
+        # Der Haken schaltet das Tempo frei. Er ist bei jedem Export wieder
+        # aus: ein gemerkter Faktor von der letzten Fahrt beschleunigte sonst
+        # die naechste ungewollt.
+        self.tempo_check = QCheckBox("Speed factor:", gruppe)
+        self.tempo_check.setToolTip("Tick to change the speed. Without the "
+                                    "tick the export keeps 1.00 x.")
+        grid.addWidget(self.tempo_check, 0, 0)
         grid.addWidget(self.tempo_regler, 0, 1)
         grid.addWidget(self.tempo_feld, 0, 2)
 
@@ -227,11 +468,6 @@ class ExportBestaetigung(QDialog):
         self.ziel_feld.setToolTip("Enter the wanted video length in minutes "
                                   "and press Set; the factor is calculated "
                                   "from it.")
-        try:
-            self.ziel_feld.setValue(int(self.settings.value(
-                "export2gopro/ziel_min", 89)))
-        except (TypeError, ValueError):
-            self.ziel_feld.setValue(89)
         ziel_knopf = QPushButton("Set", gruppe)
         grid.addWidget(QLabel("Target length:", gruppe), 1, 0)
         grid.addWidget(self.ziel_feld, 1, 1)
@@ -248,20 +484,24 @@ class ExportBestaetigung(QDialog):
         self.tempo_info = QLabel("", gruppe)
         self.tempo_info.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
         self.tempo_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        # Platz fuer alle sieben moeglichen Zeilen: das offene Fenster
+        # waechst nicht mit, wenn beim Verstellen welche dazukommen.
+        self.tempo_info.setText("\n" * 6)
+        self.tempo_info.setMinimumHeight(self.tempo_info.sizeHint().height())
+        self.tempo_info.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         grid.addWidget(self.tempo_info, 3, 0, 1, 3)
         grid.setColumnStretch(1, 1)
 
-        try:
-            faktor = float(self.settings.value("export2gopro/faktor", 1.0))
-        except (TypeError, ValueError):
-            faktor = 1.0
         try:
             grenze = int(self.settings.value("export2gopro/grenze_kmh", 65))
         except (TypeError, ValueError):
             grenze = 65
         self.grenze_feld.setValue(grenze)
-        self._tempo_setzen(faktor)
+        self._tempo_teile = (self.tempo_regler, self.tempo_feld,
+                             self.ziel_feld, ziel_knopf)
+        self._tempo_schalten(False)
 
+        self.tempo_check.toggled.connect(self._tempo_schalten)
         self.tempo_regler.valueChanged.connect(
             lambda w: self._tempo_setzen(w / 100.0))
         self.tempo_feld.valueChanged.connect(self._tempo_setzen)
@@ -271,6 +511,14 @@ class ExportBestaetigung(QDialog):
         # ueberschriebe es einen am Regler gewaehlten Faktor.
         self.ziel_feld.lineEdit().returnPressed.connect(self._auf_ziel)
         return gruppe
+
+    def _tempo_schalten(self, an):
+        """Haken "Speed factor": ohne ihn gilt immer 1.00 x."""
+        for w in self._tempo_teile:
+            w.setEnabled(bool(an))
+        # Startwert ist die Laenge dieses Videos, aufgerundet.
+        self.ziel_feld.setValue(math.ceil(self._laenge_roh() / 60.0 - 1e-9))
+        self._tempo_setzen(1.0)
 
     def _tempo_setzen(self, faktor):
         e = self._e2g
@@ -282,6 +530,7 @@ class ExportBestaetigung(QDialog):
             w.setValue(wert)
             w.blockSignals(False)
         self._tempo_anzeigen()
+        self._score_anzeigen()
         if hasattr(self, "_voice_ok"):          # erst nach dem Aufbau
             self._schalter_nachziehen()
 
@@ -297,7 +546,6 @@ class ExportBestaetigung(QDialog):
             return
         # Aufrunden auf 0,01: das Video soll die Ziellaenge nicht
         # ueberschreiten (abgerundet wurden aus 1:29:00 sonst 1:29:16).
-        import math
         self._tempo_setzen(math.ceil(laenge / sek * 100 - 1e-9) / 100)
 
     def _laenge_roh(self):
@@ -405,7 +653,5 @@ class ExportBestaetigung(QDialog):
         if self._voice_ok:
             self.settings.setValue("encoder/voice", 1 if self.voice_check.isChecked() else 0)
         if self._export2gopro:
-            self.settings.setValue("export2gopro/faktor", self.faktor)
             self.settings.setValue("export2gopro/grenze_kmh", self.grenze_feld.value())
-            self.settings.setValue("export2gopro/ziel_min", self.ziel_feld.value())
         self.accept()

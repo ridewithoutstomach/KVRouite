@@ -9726,12 +9726,20 @@ class MainWindow(QMainWindow):
                 sprechstellen=(anzahl, sekunden) if anzahl else None,
                 fahrzeugstellen=len(self._fahrzeugstellen_global()),
                 export2gopro=bool(gopro),
-                gopro_punkte=gopro.get("punkte") if gopro else None)
+                gopro_punkte=gopro.get("punkte") if gopro else None,
+                gopro_quellen=self.playlist if gopro else None,
+                gopro_dauern=self.video_durations if gopro else None,
+                gopro_schnitte=(self.cut_manager.get_cut_intervals()
+                                if gopro else None))
             ergebnis = frage.exec()
             # Die drei Schalter koennen dort umgestellt worden sein.
             self._sprechstellen_bedienung_nachziehen()
             if ergebnis != QDialog.Accepted:
                 return
+            # Gyrodaten aus den Metadaten oder (Haken im Fenster) aus der GPX
+            if gopro:
+                gopro["gyro_aus_gpx"] = bool(frage.gyro_aus_gpx)
+                lrv_erstellen = bool(frage.lrv_erstellen)
             # Geschwindigkeit (Export2GoPro, 7.08): Video und GPS werden um
             # denselben Faktor beschleunigt. Nicht mit 360 - dessen
             # Blickverlauf haengt an den Zeitstempeln der Quelle.
@@ -9907,7 +9915,7 @@ class MainWindow(QMainWindow):
             # GL999999.LRV) - nur so wird die LRV gefunden.
             ausgabe = None
             if gopro:
-                namen = self._export2gopro_ziel()
+                namen = self._export2gopro_ziel(lrv_erstellen)
                 if namen is None:
                     return
                 ausgabe, gopro["lrv"] = namen
@@ -12614,7 +12622,7 @@ class MainWindow(QMainWindow):
 
         return final_truncated, first_gpx_video_time, None
 
-    def _export2gopro_ziel(self):
+    def _export2gopro_ziel(self, mit_lrv=True):
         """Ordner und GoPro-Nummer fuer Export2GoPro waehlen.
 
         Die LRV wird nur ueber das GoPro-Schema gefunden
@@ -12622,6 +12630,9 @@ class MainWindow(QMainWindow):
         999999 - so hoch zaehlt keine Kamera. Ist die Nummer im Ordner schon
         vergeben (MP4 oder LRV), wird nach einer anderen gefragt;
         ueberschrieben wird nie etwas.
+        mit_lrv=False (Haken "Create LRV" aus): lrv_pfad ist None. Die Nummer
+        muss trotzdem fuer beide frei sein - eine alte LRV mit derselben
+        Nummer wuerde sonst dem neuen Video zugeordnet.
         Rueckgabe (mp4_pfad, lrv_pfad) oder None (abgebrochen).
         """
         from core import export2gopro
@@ -12649,6 +12660,9 @@ class MainWindow(QMainWindow):
             if not ok:
                 return None
         mp4, lrv = export2gopro.gopro_namen(ordner, nummer)
+        if not mit_lrv:
+            print(f"[Export2GoPro] Output: {mp4} (without LRV)")
+            return mp4, None
         print(f"[Export2GoPro] Output: {mp4} + {os.path.basename(lrv)}")
         return mp4, lrv
 

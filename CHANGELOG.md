@@ -8,7 +8,117 @@ Versions up to and including 5.0 are documented in the GitHub releases only.
 
 ---
 
-## 7.08 - unreleased
+## 7.09 - 2026-12-30
+
+### Added
+
+**Export2GoPro: gyro data calculated from the GPX when the source has none**
+
+If all source videos have gyro data in their metadata, it is used, whatever
+GoPro it is and also with GPS switched off. If a source has none (a plain
+video, a Gyroflow export, another camera), the motion data is now calculated
+from the GPX (core/gpx_bewegung.py): changes of direction give yaw, the
+gradient gives pitch, curves and speed give the lean angle, plus acceleration
+and the gravity vector. An artificial vibration as strong as measured on a
+MISSION 1 is added. In 7.08 such an export got GPS only. It is one or the
+other for the whole export, never mixed: if one source video has no gyro
+data, all of it is calculated from the GPX. Curves are calculated separately
+on both sides of a cut. No extra package is needed.
+
+- The Export2GoPro window shows where the gyro data comes from. When it is
+  calculated from the GPX, this is highlighted. The log says it, too.
+- A checkbox below it, "Calculate gyro from the GPX instead of using the
+  metadata", switches to the GPX although the source has gyro data, for
+  cameras with bad gyro data. It is off again for the next export.
+- A file made with Export2GoPro 7.07 has telemetry, but only GPS. It counts as
+  a source without gyro data.
+- Calculated data describes the ride, not the camera. A stabilization rating
+  based on it says nothing about how steady the picture really is.
+
+Checked with a HERO10 recording (GPS off) and a plain video of the same ride,
+each at 1.00 x and 1.37 x: all four accepted, rated 3.9 to 4.1.
+
+**Export2GoPro: estimate of the Stabilization Score before the export**
+
+The Export2GoPro window has a button "Check Score". It estimates the
+Stabilization Score that the Rouvy Route Creator will show for this export
+(minimum 2.5), before anything is rendered (core/stabilitaet.py). It uses the
+cuts, the speed factor and the selected source of the gyro data. The result
+is shown in the button, green from 2.5 and red below.
+
+- With metadata the source videos are read on the first click: 86 s for a
+  ride of 14 files on a USB hard drive. They stay in memory until KVRouite is
+  closed, so another speed factor or other cuts need no new reading. Calculated
+  from the GPX it takes about 2 s. A second click stops it.
+- With metadata the score follows the speed factor by itself; calculated from
+  the GPX the button has to be clicked again. A higher factor lowers the score,
+  because every movement gets faster.
+- What counts, as found out with test files: only the gyroscope, and of it only
+  slow swinging to the left and right (about 0.3 to 3 Hz), as when riding out
+  of the saddle. Changing the other motion data made no difference. The
+  estimate is 5 x the share of 2-second sections in which this swinging stays
+  low.
+- The formula is not published. It was fitted to six results of the Route
+  Creator from two rides with a HERO10 and matches them to about 0.1. Other
+  cameras were not checked. It is an estimate, the real score can differ.
+
+  | Ride | Gyro data | Estimate | Route Creator |
+  |---|---|---|---|
+  | 1, 1.00 x | metadata | 2.4 | 2.4 |
+  | 1, 1.00 x | metadata, only slow swinging | 2.5 | 2.4 |
+  | 1, 1.00 x | metadata, swinging halved | 4.1 | 4.0 |
+  | 2, 1.55 x | metadata | 0.3 | 0.2 |
+  | 2, 1.55 x | metadata, swinging reduced to 30 % | 2.9 | 2.8 |
+  | 2, 1.55 x | calculated from the GPX | 4.0 | 4.1 |
+
+**Export2GoPro: the low-res file can be left out**
+
+The Export2GoPro window has a checkbox "Create LRV". It is ticked for every
+export; without the tick only the MP4 is created. The number of the file must
+still be free for both, because an old LRV with the same number would
+otherwise be taken for the new video.
+
+### Changed
+
+**Export2GoPro: the speed factor is off until it is ticked.** 7.08 remembered
+the factor, so the factor of the last ride could speed up the next one
+unnoticed. Now every export starts at 1.00 x, and slider, field and target
+length only work after "Speed factor" is ticked. The target length starts
+with the length of the video (rounded up to minutes) instead of the last
+value.
+
+**Export2GoPro: camera identity from the first source video that has one**,
+not only from the very first video. Only without any, the default is used.
+
+### Fixed
+
+**Export2GoPro: jumps in the motion data with a speed factor**
+
+With a factor above 1.00 x, 7.08 left out whole one-second packets of the
+source. At 2 x this made the camera orientation jump by up to 20 degrees
+between packets. The motion data (gyro, accelerometer, orientation, ...) is
+now converted to the new time value by value, and the turn rates rise with
+the factor.
+
+**Export2GoPro: wrong GPS format for GoPro files without GPS**
+
+A GoPro file recorded with GPS switched off still has motion data, but no GPS
+stream to copy the format from. It always got GPS9. The GPS from the GPX
+(e.g. from a bike computer) is now written in the format of the camera model:
+GPS5 up to HERO10, GPS5 and GPS9 for HERO11/HERO12, GPS9 only for HERO13,
+MAX 2 and MISSION 1.
+
+**Export2GoPro: no progress and no messages in the export window**
+
+While the low-res file (LRV) was created, the export window showed no
+progress, and other Export2GoPro messages were missing, too. They only
+appeared when KVRouite was started with -v. The functions had stored the
+"print" of the program start, which is muted without -v
+(core/export2gopro.py). The files themselves were not affected.
+
+---
+
+## 7.08 - 2026-12-27
 
 ### Added
 
@@ -76,7 +186,7 @@ Firmware "H26" was not known before and was shown as HERO11.
 
 ---
 
-## 7.07 - 2026-10-24
+## 7.07 - unreleased (included in 7.08)
 
 ### Added
 

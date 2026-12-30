@@ -637,8 +637,10 @@ class EncoderDialog(QDialog):
         dieselbe Telemetrie geben. Rueckgabe (mp4_ok, lrv_ok); Fehler gehen
         ins Log, das exportierte Video bleibt in jedem Fall.
 
-        Die Bewegungsdaten kommen aus den Original-GoPros, zugeordnet ueber
-        die Zuordnung, die der Render eben gemerkt hat."""
+        Die Bewegungsdaten kommen aus den Quelldateien, zugeordnet ueber
+        die Zuordnung, die der Render eben gemerkt hat. Ohne Gyrodaten
+        in der Quelle (oder mit dem Haken im Exportfenster) werden sie fuer
+        den ganzen Export aus der GPX berechnet (core/gpx_bewegung)."""
         import datetime
         from core import export2gopro
         from managers import ges_encoder_manager
@@ -654,16 +656,22 @@ class EncoderDialog(QDialog):
                 print(f"[Export2GoPro] Speed x{faktor:.2f}: GPS time "
                       f"compressed like the video")
             quelle = gopro.get("quelle") or ""
-            kennungen = export2gopro.quell_kennungen(quelle) if quelle else {}
-            if kennungen:
-                print(f"[Export2GoPro] GoPro identity taken from "
-                      f"{os.path.basename(quelle)}")
             zuordnung = ges_encoder_manager.LETZTE_ZUORDNUNG
+            # Kennung immer von der Quelle: die erste GoPro-Datei zaehlt.
+            # Nur wenn keine Quelle eine hat, gilt die Vorgabe.
+            kennungen = {}
+            for pfad in [quelle] + [d[0] for d in (zuordnung or {}).get("dateien", [])]:
+                kennungen = export2gopro.quell_kennungen(pfad) if pfad else {}
+                if kennungen:
+                    print(f"[Export2GoPro] GoPro identity taken from "
+                          f"{os.path.basename(pfad)}")
+                    break
             if not zuordnung:
                 print("[Export2GoPro] No time mapping from the render - "
                       "GPS only, without motion data")
             telemetrie = export2gopro.einbauen(mp4_pfad, punkte, start,
-                                               kennungen, zuordnung=zuordnung)
+                                               kennungen, zuordnung=zuordnung,
+                                               nur_gpx=bool(gopro.get("gyro_aus_gpx")))
         except Exception as e:
             print(f"[Export2GoPro][ERROR] {e}")
             return False, False

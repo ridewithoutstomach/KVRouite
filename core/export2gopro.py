@@ -46,6 +46,17 @@ Zeitstempel (STMP/TSMP) werden auf den Export umgerechnet. Nur GPS kommt
 aus der GPX, und zwar im Format der Quellkamera: HERO11 schreibt GPS5 und
 GPS9, HERO13/MAX 2/MISSION 1 nur GPS9.
 
+Regel: Hat die Quelle Gyrodaten, werden immer diese genommen. Hat sie keine
+(reines Video, Gyroflow, andere Kamera), werden sie aus der GPX berechnet
+(core/gpx_bewegung). Das gilt immer fuer den ganzen Export, gemischt wird
+nie: fehlen die Gyrodaten in einer Quelle, kommen alle aus der GPX. Als
+Notweg bei schlechten Gyrodaten gibt es dafuer einen Haken im Exportfenster
+(nur_gpx). Bei einer
+Geschwindigkeit > 1 werden die echten Daten durchgehend auf die neue Zeit
+umgerechnet (_umrechnen) - ganze Pakete wegzulassen, liess die Ausrichtung
+an jeder Paketgrenze springen. Getestet am 28.12.2026: echte Daten 1,00x und
+1,37x, berechnete 1,00x und 1,37x, alle angenommen mit 3,9 bis 4,1 Sternen.
+
 Wie eingebaut wird - ohne MP4Box/ffmpeg, auf Linux, Windows und macOS gleich:
   1. Die GPMF-Pakete werden als eigene "mdat"-Box ans Dateiende gehaengt.
   2. Dahinter kommt ein neues "moov": das alte plus die Telemetriespur, die
@@ -56,11 +67,14 @@ auch bei 11 GB. Bis Schritt 3 gilt das alte moov (es steht vor dem neuen),
 danach das neue; die Datei ist also zu jedem Zeitpunkt abspielbar.
 """
 
+import array
 import bisect
 import datetime
 import math
 import os
 import struct
+
+from core import gpx_bewegung
 
 NS_SAMPLE_MS = 1001        # Dauer eines GPMF-Pakets in ms (wie die GoPro)
 HZ = 10                    # GPS-Messungen je Paket
@@ -135,6 +149,17 @@ def freie_nummer(ordner, ab=NUMMER_VORGABE):
     return None
 
 
+def _log(*args, **kwargs):
+    """Vorgabe fuer log=...: holt print erst beim AUFRUF.
+
+    Nicht log=print schreiben: das merkt sich das print vom Laden des
+    Moduls. Ohne -v ist es da stummgeschaltet (KVRouite.py), und das
+    Exportfenster schaltet es erst waehrend des Exports wieder ein - so
+    fehlten LRV-Fortschritt und Meldungen im normalen Start.
+    """
+    print(*args, **kwargs)
+
+
 # ---------------------------------------------------------------------------
 # LRV: das kleine Vorschauvideo der GoPro
 # ---------------------------------------------------------------------------
@@ -144,7 +169,7 @@ def freie_nummer(ordner, ab=NUMMER_VORGABE):
 LRV_BREITE, LRV_HOEHE, LRV_KBPS = 768, 432, 3000
 
 
-def lrv_erzeugen(quelle, ziel, log=print, abbruch=None, pumpen=None):
+def lrv_erzeugen(quelle, ziel, log=_log, abbruch=None, pumpen=None):
     """Aus der fertigen MP4 die LRV rendern (nur Bild, H.264 768x432).
 
     abbruch(): True -> abbrechen (die halbe LRV wird geloescht).
@@ -517,9 +542,15 @@ def _stmp(strm):
 class _QuellTelemetrie:
     """Die GPMF-Pakete einer Original-GoPro mit ihren Startzeiten."""
 
-    def __init__(self, pfad):
+    def __init__(self, pfad, hoechstens=None, je_paket=None):
+        """hoechstens: nur so viele Pakete lesen (fuer hat_bewegung).
+        je_paket(): vor jedem Paket gerufen; eine Ausnahme daraus bricht das
+        Lesen ab (core/stabilitaet)."""
+        self._je_paket = je_paket
         self.pakete, self.starts = [], []
         self.modell, self.formate = None, set()
+        self._hoechstens = hoechstens
+        self._reihen = {}
         groesse = os.path.getsize(pfad)
         with open(pfad, "rb") as f:
             o, k, sz = _moov_finden(f, groesse)
@@ -569,6 +600,10 @@ class _QuellTelemetrie:
                 for _ in range(je_block):
                     if nr >= n:
                         break
+                    if self._hoechstens and nr >= self._hoechstens:
+                        break
+                    if self._je_paket:
+                        self._je_paket()
                     f.seek(pos)
                     self.pakete.append(f.read(groessen[nr]))
                     pos += groessen[nr]
@@ -580,7 +615,62 @@ class _QuellTelemetrie:
             for _ in range(anzahl):
                 self.starts.append(t / float(ts))
                 t += dauer
+        self.ende = t / float(ts)
         self.starts = self.starts[:len(self.pakete)]
+
+    def hat_bewegung(self):
+        """True, wenn Gyroskop UND Beschleunigung mit Werten drin sind. Ein
+        Export mit 7.07 hat zwar eine Telemetriespur, aber nur mit GPS."""
+        if not hasattr(self, "_bewegung"):
+            gefunden = set()
+            for p in self.pakete[:5]:
+                for k, t in _klv_liste(p, 8, len(p)):
+                    if k == b"STRM":
+                        gefunden |= {k3 for k3, d in _klv_liste(t, 8, len(t))
+                                     if k3 in (b"GYRO", b"ACCL") and len(d) > 8}
+            self._bewegung = len(gefunden) == 2
+        return self._bewegung
+
+    def reihe(self, schluessel):
+        """Alle Werte eines Stroms hintereinander: (bytes je Probe, bytes,
+        Nummer der ersten Probe je Paket). Bei ACCL und GYRO statt der bytes
+        die laufenden Summen je Achse, zum Mitteln."""
+        if schluessel in self._reihen:
+            return self._reihen[schluessel]
+        breite, teile, erste, nr = 0, [], [], 0
+        for p in self.pakete:
+            erste.append(nr)
+            for k, t in _klv_liste(p, 8, len(p)):
+                if k != b"STRM":
+                    continue
+                d = _klv_liste(t, 8, len(t))[-1][1]
+                if d[:4] == schluessel:
+                    anzahl = struct.unpack(">H", d[6:8])[0]
+                    breite = d[5] or breite
+                    teile.append(d[8:8 + d[5] * anzahl])
+                    nr += anzahl
+        erste.append(nr)
+        daten = b"".join(teile)
+        if schluessel in _MITTELN:
+            werte = struct.unpack(f">{len(daten) // 2}h", daten)
+            summen = []
+            for achse in range(3):
+                s, reihe = 0, array.array("q", [0])
+                for w in werte[achse::3]:
+                    s += w
+                    reihe.append(s)
+                summen.append(reihe)
+            daten = summen
+        self._reihen[schluessel] = (breite, daten, erste)
+        return self._reihen[schluessel]
+
+    def probe_bei(self, erste, sekunde):
+        """Nummer der Probe (mit Bruchteil) zu einer Sekunde der Datei."""
+        i = min(max(bisect.bisect_right(self.starts, sekunde) - 1, 0),
+                len(self.starts) - 1)
+        bis = self.starts[i + 1] if i + 1 < len(self.starts) else self.ende
+        f = (sekunde - self.starts[i]) / max(1e-6, bis - self.starts[i])
+        return erste[i] + min(max(f, 0.0), 1.0) * (erste[i + 1] - erste[i])
 
     def paket_bei(self, sekunde):
         if not self.pakete:
@@ -589,7 +679,7 @@ class _QuellTelemetrie:
         return self.pakete[min(max(i, 0), len(self.pakete) - 1)]
 
 
-def quell_telemetrie(pfad, log=print):
+def quell_telemetrie(pfad, log=_log):
     """_QuellTelemetrie einer Datei, oder None (keine GoPro-Telemetrie)."""
     try:
         t = _QuellTelemetrie(pfad)
@@ -598,6 +688,21 @@ def quell_telemetrie(pfad, log=print):
             f"{os.path.basename(pfad)}: {e}")
         return None
     return t if t.pakete else None
+
+
+def ohne_bewegungsdaten(pfade):
+    """Die Dateien aus pfade, die keine Gyrodaten haben. Ist eine dabei, wird
+    der ganze Export aus der GPX berechnet. Liest nur den Dateianfang."""
+    fehlt = []
+    for pfad in pfade:
+        try:
+            if _QuellTelemetrie(pfad, hoechstens=5).hat_bewegung():
+                continue
+        except (OSError, Export2GoProFehler, struct.error, AttributeError,
+                IndexError):
+            pass
+        fehlt.append(pfad)
+    return fehlt
 
 
 def _rohzeit(zuordnung, t):
@@ -639,16 +744,122 @@ def _neu_takten(strm, out_us, basis, zaehler):
     return _verschachtelt(b"STRM", neu)
 
 
-def pakete_mit_bewegung(gps_pakete, zuordnung, telemetrien, log=print):
+# Bei Geschwindigkeit > 1: diese Stroeme werden ueber die Zeit gemittelt ...
+_MITTELN = (b"ACCL", b"GYRO")
+# ... und bei diesen zaehlt die Probe der passenden Quellzeit. Alle uebrigen
+# (Szene, Farben, Gesichter, ...) kommen aus dem Quellpaket der Paketmitte.
+_NAECHSTE = (b"CORI", b"IORI", b"GRAV", b"SHUT", b"WBAL", b"WRGB", b"ISOE",
+             b"EVTG", b"YAVG", b"UNIF", b"FASC", b"WNDM", b"MWET", b"AALP",
+             b"MSKP", b"LSKP", b"CSCM")
+
+
+def _umrechnen(strm, tel, pfad, zuordnung, out_s, dauer_s, faktor):
+    """Einen Strom auf die beschleunigte Zeit umrechnen.
+
+    Jede Probe bekommt den Wert ihrer eigenen Quellzeit. ACCL und GYRO werden
+    ueber die Zeit gemittelt, die eine Probe jetzt umfasst; die Drehrate mal
+    Faktor, damit die Drehung insgesamt gleich bleibt."""
+    teile = _klv_liste(strm, 8, len(strm))
+    if not teile:
+        return strm
+    schluessel, d = teile[-1]
+    anzahl = struct.unpack(">H", d[6:8])[0]
+    if schluessel not in _MITTELN + _NAECHSTE or not anzahl:
+        return strm
+    breite, daten, erste = tel.reihe(schluessel)
+    gesamt = erste[-1]
+    if breite != d[5] or not gesamt:
+        return strm
+    voll = anzahl
+    anzahl = max(1, round(voll * min(1.0, dauer_s * 1000.0 / NS_SAMPLE_MS)))
+    schritt = NS_SAMPLE_MS / 1000.0 / voll
+
+    def stelle(t):
+        datei, sek = _rohzeit(zuordnung, t)
+        # Reicht das Paket in die naechste Datei, bleibt es beim Ende dieser.
+        return tel.probe_bei(erste, sek) if datei == pfad else None
+    stellen, vorige = [], None
+    for k in range(anzahl):
+        p = stelle(out_s + k * schritt)
+        vorige = p if p is not None else vorige
+        stellen.append(vorige)
+    fest = next((p for p in stellen if p is not None), 0.0)
+    stellen = [fest if p is None else p for p in stellen]
+    if schluessel in _MITTELN:
+        mal = faktor if schluessel == b"GYRO" else 1.0
+        werte = []
+        for p in stellen:
+            a = min(max(p, 0.0), max(0.0, gesamt - faktor))
+            b = min(a + faktor, float(gesamt))
+            ia, ib = min(int(a), gesamt - 1), min(int(b), gesamt - 1)
+            for s in daten:
+                sa = s[ia] + (s[ia + 1] - s[ia]) * (a - ia)
+                sb = s[ib] + (s[ib + 1] - s[ib]) * (b - ib)
+                w = round((sb - sa) / max(1e-9, b - a) * mal)
+                werte.append(max(-32768, min(32767, w)))
+        neu = struct.pack(f">{len(werte)}h", *werte)
+    else:
+        neu = b"".join(daten[i * breite:(i + 1) * breite] for i in (
+            min(max(int(p + 0.5), 0), gesamt - 1) for p in stellen))
+    inhalt = b"".join(t for _k, t in teile[:-1])
+    return _verschachtelt(b"STRM", inhalt + _klv(
+        schluessel, chr(d[4]), breite, anzahl, neu))
+
+
+# Koepfe der berechneten Stroeme, wie eine MISSION 1 sie schreibt (HERO10 ist
+# gleich); Temperatur 45,8 Grad wie gemessen.
+_IMU_KOPF = (_klv(b"ORIN", "c", 3, 1, b"ZXY"),
+             _klv(b"TMPC", "f", 4, 1, struct.pack(">f", 45.8)))
+_GPX_STROEME = {
+    b"ACCL": (b"Accelerometer", b"m/s\xb2", gpx_bewegung.SKALA_ACCL),
+    b"GYRO": (b"Gyroscope", b"rad/s", gpx_bewegung.SKALA_GYRO),
+    b"CORI": (b"CameraOrientation", None, gpx_bewegung.SKALA_Q),
+    b"IORI": (b"ImageOrientation", None, gpx_bewegung.SKALA_Q),
+    b"GRAV": (b"Gravity Vector", None, gpx_bewegung.SKALA_Q),
+}
+
+
+def _gpx_stroeme(bewegung, i, out_us, dauer_s, zaehler):
+    """Die berechneten Stroeme eines Ausgabepakets als STRM-Bloecke."""
+    aus = b""
+    for schluessel, breite, anzahl, daten in bewegung.paket(i, dauer_s):
+        name, einheit, skala = _GPX_STROEME[schluessel]
+        zaehler[name] = zaehler.get(name, 0) + anzahl
+        aus += _verschachtelt(b"STRM", (
+            _klv(b"STMP", "J", 8, 1, struct.pack(">Q", out_us))
+            + _klv(b"TSMP", "L", 4, 1, struct.pack(">L", zaehler[name]))
+            + _klv(b"STNM", "c", len(name), 1, name)
+            + ((_IMU_KOPF[0] + _klv(b"SIUN", "c", len(einheit), 1, einheit))
+               if einheit else b"")
+            + _klv(b"SCAL", "s", 2, 1, struct.pack(">h", skala))
+            + (_IMU_KOPF[1] if einheit else b"")
+            + _klv(schluessel, "s", 2 * breite, anzahl, daten)))
+    return aus
+
+
+def pakete_mit_bewegung(gps_pakete, zuordnung, telemetrien, log=_log,
+                        bewegung=None, dauern=None):
     """Je Ausgabepaket: die Stroeme des passenden Quellpakets (ohne dessen
     GPS) mit neuen Zeitstempeln, dazu das GPS aus gps_pakete an der Stelle,
-    an der die Kamera ihr GPS schreibt. Ohne Quellpaket bleibt das reine
-    GPS-Paket. telemetrien: {pfad: _QuellTelemetrie oder None}."""
-    neu, aus_quelle, zaehler = [], 0, {}
+    an der die Kamera ihr GPS schreibt. Mit bewegung (gpx_bewegung.
+    GpxBewegung) kommen die Bewegungsdaten aller Pakete aus der GPX.
+    telemetrien: {pfad: _QuellTelemetrie oder None}."""
+    neu, aus_quelle, aus_gpx, zaehler = [], 0, 0, {}
+    faktor = float(zuordnung.get("faktor", 1.0) or 1.0)
     for i, gps in enumerate(gps_pakete):
         out_s = i * NS_SAMPLE_MS / 1000.0
         pfad, sek = _rohzeit(zuordnung, out_s + NS_SAMPLE_MS / 2000.0)
         tel = telemetrien.get(pfad)
+        dauer_s = (dauern[i] if dauern else NS_SAMPLE_MS) / 1000.0
+        out_us = int(round(out_s * 1e6))
+        if bewegung is not None:
+            teile = _klv_liste(gps, 8, len(gps))
+            neu.append(_verschachtelt(b"DEVC", (
+                b"".join(t for k, t in teile if k != b"STRM")
+                + _gpx_stroeme(bewegung, i, out_us, dauer_s, zaehler)
+                + b"".join(t for k, t in teile if k == b"STRM"))))
+            aus_gpx += 1
+            continue
         quelle = tel.paket_bei(sek) if tel else None
         if quelle is None:
             neu.append(gps)
@@ -658,7 +869,6 @@ def pakete_mit_bewegung(gps_pakete, zuordnung, telemetrien, log=print):
         zeiten = [s for s in (_stmp(t) for k, t in teile if k == b"STRM")
                   if s is not None]
         basis = min(zeiten) if zeiten else 0
-        out_us = int(round(out_s * 1e6))
         inhalt, gps_drin = b"", False
         for k, t in teile:
             if k != b"STRM":
@@ -668,13 +878,21 @@ def pakete_mit_bewegung(gps_pakete, zuordnung, telemetrien, log=print):
                     inhalt += b"".join(gps_strms)
                     gps_drin = True
             else:
+                if faktor > 1.0:
+                    t = _umrechnen(t, tel, pfad, zuordnung, out_s, dauer_s,
+                                   faktor)
                 inhalt += _neu_takten(t, out_us, basis, zaehler)
         if not gps_drin:
             inhalt += b"".join(gps_strms)
         neu.append(_verschachtelt(b"DEVC", inhalt))
         aus_quelle += 1
-    log(f"[Export2GoPro] Motion data (gyro, accelerometer, orientation, ...) "
-        f"from the source GoPro files in {aus_quelle} of {len(neu)} packets")
+    if aus_quelle:
+        log(f"[Export2GoPro] Gyro/motion data: taken from the metadata of the "
+            f"source files in {aus_quelle} of {len(neu)} packets"
+            + (f", converted to speed x{faktor:.2f}" if faktor > 1.0 else ""))
+    if aus_gpx:
+        log(f"[Export2GoPro] Gyro/motion data: CALCULATED FROM THE GPX in "
+            f"{aus_gpx} of {len(neu)} packets, not taken from metadata")
     return neu
 
 
@@ -767,8 +985,8 @@ def _mvhd_werte(mvhd):
     return ts, dauer, naechste, naechste_pos
 
 
-def einbauen(mp4_pfad, punkte, start_utc, kennungen=None, log=print,
-             zuordnung=None, pakete=None):
+def einbauen(mp4_pfad, punkte, start_utc, kennungen=None, log=_log,
+             zuordnung=None, pakete=None, nur_gpx=False):
     """Telemetrie und GoPro-Kennungen in mp4_pfad einbauen (an Ort und Stelle).
 
     punkte:    [(rel_s, lat, lon, ele), ...], Zeit relativ zum Videoanfang
@@ -779,6 +997,8 @@ def einbauen(mp4_pfad, punkte, start_utc, kennungen=None, log=print,
                Render - dann kommen die Bewegungsdaten aus den Quellen
     pakete:    fertige (pakete, dauern) - fuer die LRV, die dieselbe
                Telemetrie bekommt wie die grosse Datei
+    nur_gpx:   Gyrodaten immer aus der GPX berechnen, auch wenn die Quelle
+               welche hat (Haken im Exportfenster)
     Rueckgabe: (pakete, dauern)
     """
     kennungen = dict(kennungen or {})
@@ -811,7 +1031,7 @@ def einbauen(mp4_pfad, punkte, start_utc, kennungen=None, log=print,
 
         if pakete is None:
             pakete, dauern = _pakete_bauen(punkte, start_utc, video_s, modell,
-                                           zuordnung, log)
+                                           zuordnung, log, nur_gpx)
         else:
             pakete, dauern = pakete
         daten = b"".join(pakete)
@@ -855,7 +1075,8 @@ def einbauen(mp4_pfad, punkte, start_utc, kennungen=None, log=print,
     return pakete, dauern
 
 
-def _pakete_bauen(punkte, start_utc, video_s, modell, zuordnung, log):
+def _pakete_bauen(punkte, start_utc, video_s, modell, zuordnung, log,
+                  nur_gpx=False):
     """GPS aus der GPX, im Format der Quellkamera; mit Zuordnung dazu die
     Bewegungsdaten aus den Quellen."""
     telemetrien = {}
@@ -866,17 +1087,38 @@ def _pakete_bauen(punkte, start_utc, video_s, modell, zuordnung, log):
     erste = next((t for t in telemetrien.values() if t), None)
     if erste:
         modell = erste.modell or modell
-        formate = tuple(sorted(erste.formate)) or VORGABE_GPS
-    else:
-        # Ohne Telemetrie nach dem Kameranamen: die neuen schreiben nur GPS9.
-        formate = (VORGABE_GPS if modell.startswith(("HERO13", "MISSION", "MAX"))
-                   else GPS_FORMATE)
+    # GPS-Format wie die Quelle; hat sie kein GPS (z.B. GPS aus), nach dem
+    # Kameranamen: bis HERO10 nur GPS5, HERO11/12 beide, die neuen nur GPS9.
+    formate = tuple(sorted(erste.formate)) if erste else ()
+    if not formate:
+        if modell.startswith(("HERO13", "MISSION", "MAX")):
+            formate = VORGABE_GPS
+        elif modell.startswith(("HERO11", "HERO12")):
+            formate = GPS_FORMATE
+        else:
+            formate = ("GPS5",)
     pakete, dauern = gpmf_pakete(punkte, start_utc, video_s, modell, formate)
     log(f"[Export2GoPro] {len(pakete)} GPMF packets ({modell}, "
         f"{'+'.join(formate)} {HZ} Hz) for {video_s:.3f} s video")
-    if erste:
-        pakete = pakete_mit_bewegung(pakete, zuordnung, telemetrien, log)
-    else:
-        log("[Export2GoPro] No GoPro telemetry in the sources - GPS only, "
-            "without motion data (stabilization cannot be rated)")
+    if not zuordnung:
+        log("[Export2GoPro] GPS only, without motion data (stabilization "
+            "cannot be rated)")
+        return pakete, dauern
+    bewegung = None
+    fehlt = [p for p, t in telemetrien.items() if not (t and t.hat_bewegung())]
+    if fehlt or nur_gpx:
+        if fehlt:
+            log("[Export2GoPro] No gyro metadata in "
+                + ", ".join(os.path.basename(p) for p in fehlt)
+                + " - calculating the gyro data of the whole export from "
+                "the GPX ...")
+        else:
+            log("[Export2GoPro] Chosen: gyro from the GPX instead of the "
+                "metadata - calculating ...")
+        faktor = float(zuordnung.get("faktor", 1.0) or 1.0)
+        bewegung = gpx_bewegung.GpxBewegung(
+            punkte, video_s, [s[2] / faktor for s in zuordnung["stuecke"][1:]],
+            faktor)
+    pakete = pakete_mit_bewegung(pakete, zuordnung, telemetrien, log,
+                                 bewegung, dauern)
     return pakete, dauern
