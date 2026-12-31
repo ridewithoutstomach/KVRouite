@@ -41,10 +41,10 @@ each at 1.00 x and 1.37 x: all four accepted, rated 3.9 to 4.1.
 **Export2GoPro: estimate of the Stabilization Score before the export**
 
 The Export2GoPro window has a button "Check Score". It estimates the
-Stabilization Score that the Rouvy Route Creator will show for this export
-(minimum 2.5), before anything is rendered (core/stabilitaet.py). It uses the
-cuts, the speed factor and the selected source of the gyro data. The result
-is shown in the button, green from 2.5 and red below.
+Stabilization Score of this export before anything is rendered
+(core/stabilitaet.py). It uses the cuts, the speed factor and the selected
+source of the gyro data. The result is shown in the button, green from 2.5
+and red below.
 
 - With metadata the source videos are read on the first click: 86 s for a
   ride of 14 files on a USB hard drive. They stay in memory until KVRouite is
@@ -58,11 +58,11 @@ is shown in the button, green from 2.5 and red below.
   of the saddle. Changing the other motion data made no difference. The
   estimate is 5 x the share of 2-second sections in which this swinging stays
   low.
-- The formula is not published. It was fitted to six results of the Route
-  Creator from two rides with a HERO10 and matches them to about 0.1. Other
-  cameras were not checked. It is an estimate, the real score can differ.
+- The formula was fitted to six measured scores from two rides with a HERO10
+  and matches them to about 0.1. Other cameras were not checked. It is an
+  estimate, the real score can differ.
 
-  | Ride | Gyro data | Estimate | Route Creator |
+  | Ride | Gyro data | Estimate | Measured |
   |---|---|---|---|
   | 1, 1.00 x | metadata | 2.4 | 2.4 |
   | 1, 1.00 x | metadata, only slow swinging | 2.5 | 2.4 |

@@ -20,11 +20,9 @@
 
 # core/stabilitaet.py
 """
-Den "Stabilization Score" des Rouvy Route Creator (RRC) vor dem Rendern
-schaetzen (ab 7.09) - fuer das Fenster von Export2GoPro.
+Den "Stabilization Score" vor dem Rendern schaetzen (ab 7.09) - fuer das Fenster von Export2GoPro.
 
-RRC veroeffentlicht die Formel nicht. Diese hier ist an sechs Messungen
-angepasst (29./30.12.2026, zwei Fahrten mit einer HERO10, eine davon mit
+Die Formel ist an sechs Messungen angepasst (29./30.12.2026, zwei Fahrten mit einer HERO10, eine davon mit
 Geschwindigkeit 1,55) und trifft sie auf etwa 0,1. Gemessen ist auch:
   - es zaehlt nur das Gyroskop, davon nur die erste Achse (Schwenken nach
     links und rechts); ACCL, CORI, IORI, Nicken und Kippen aendern nichts
@@ -48,7 +46,7 @@ import struct
 from core import export2gopro
 from core import gpx_bewegung
 
-MINDEST = 2.5              # darunter lehnt RRC ab (Stand 12/2026)
+MINDEST = 2.5              # Mindestwert (Stand 12/2026)
 TIEF_HZ, HOCH_HZ = 3.0, 0.3
 ABSCHNITT_S = 2.0
 GRENZE = 8.4               # Grad/s

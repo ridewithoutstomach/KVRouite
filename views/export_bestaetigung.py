@@ -273,8 +273,8 @@ class ExportBestaetigung(QDialog):
         self.score_knopf.setAutoDefault(False)
         self.score_knopf.setMinimumWidth(150)
         self.score_knopf.setToolTip(
-            "Estimates the Stabilization Score of the Rouvy Route Creator "
-            "for this export\n(minimum 2.5). It is an estimate, the real "
+            "Estimates the Stabilization Score of this export\n"
+            "(minimum 2.5). It is an estimate, the real "
             "score can differ.\nWith metadata the source videos are read "
             "first; this can take a few minutes.\nClick again to stop.")
         self.score_knopf.setEnabled(bool(self._score_dateien))
